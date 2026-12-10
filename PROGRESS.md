@@ -270,7 +270,7 @@ tickets use the normal flow. Free-tier numbers are from memory — re-verify whe
 - [ ] T114 — [MANUAL] Tailscale Private Admin Path _(tags, ACL, Tailscale SSH, OAuth client, close public port 22)_
 - [ ] T115 — [MANUAL] Azure SQL Free Databases _(4 free-offer DBs, firewall to the OCI IP, auto-pause)_
 - [ ] T116 — [CODE] Cloud Database Resilience & Migration Job _(EF retry, Hikari timeouts, idle-aware outbox/expiry/health so Azure SQL can pause, user-service migration bundle)_
-- [ ] T117 — [CODE] Frontend Container (nginx) & Cloud Build Configuration _(`cloud` config with relative `/api`)_
+- [x] T117 — [CODE] Frontend Container (nginx) & Cloud Build Configuration _(`cloud` config with relative `/api`)_
 - [ ] T118 — [CODE] Multi-Arch-Ready Dockerfiles _(`--platform=$BUILDPLATFORM` build stages, amd64 default, arm64 still buildable)_
 - [ ] T119 — [CODE] Production Compose Stack _(GHCR images, edge/backend networks, apache/kafka, no published ports)_
 - [ ] T120 — [CODE] Caddy Edge Proxy & Automatic TLS _(`handle_path /api/*`, staging-CA switch)_

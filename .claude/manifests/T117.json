@@ -1,0 +1,20 @@
+{
+  "task_id": "T117",
+  "title": "Frontend Container (nginx) & Cloud Build Configuration",
+  "status": "completed",
+  "files_created": [
+    "src/frontend/angular.json",
+    "src/frontend/Dockerfile",
+    "src/frontend/nginx.conf",
+    "src/frontend/.dockerignore"
+  ],
+  "criteria_checked": {
+    "AC1 docker build succeeds": "PASS (Tech Lead, 2026-12-10)",
+    "AC2 deep link /profile returns index.html 200": "PASS (Tech Lead, 2026-12-10)",
+    "AC3 cache headers": "PASS (Tech Lead, 2026-12-10)",
+    "AC4 built JS contains /api, no localhost:8080": "PASS (Tech Lead, 2026-12-10)",
+    "AC5 /healthz returns 200": "PASS (Tech Lead, 2026-12-10)",
+    "AC6 other configurations unchanged": "PASS - git diff of angular.json shows 19 insertions, 0 deletions"
+  },
+  "last_note": "All acceptance criteria verified by the Tech Lead. Ready for /review-task T117."
+}

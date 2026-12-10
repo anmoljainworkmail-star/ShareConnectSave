@@ -1578,3 +1578,27 @@ whose implementation or ticket should pick it up.
 
 13. **admin-service lacks `spring-boot-starter-validation`**, so `@NotBlank`/`@Valid` on suspend reason and override score are not enforced server-side; the UI's reason-required and 1-5 checks are the only guard.
     Affects: T057/T058 follow-up; T091 (shared exception handling).
+
+## From T117 (Frontend Container (nginx) & Cloud Build Configuration)
+
+1. **`add_header ... always` stamps error responses with the immutable cache header** (`src/frontend/nginx.conf` lines 55, 63, 92). The `map` classifies by filename, so a 404 for a missing hashed file (for example an old chunk after a deploy) is sent with `public, max-age=31536000, immutable`. `always` is only needed for non-2xx/3xx responses and is harmful here: a browser can cache that 404 for a year, and a rollback that reuses the same deterministic hash would replay the cached 404. Installed phones are mostly shielded because the service worker prefetches the build; exposed users are first-time visitors in the 30 s before the service worker registers. Fix: drop `always` on those three lines, rebuild and re-run QA step 10.
+   **RESOLVED 2026-12-10:** `always` removed from all three `add_header` lines in `nginx.conf` and a teaching comment added above the `map`. Needs a rebuild and QA step 10 to confirm.
+   Affects: T117 itself; T122 (the build that publishes the image).
+
+2. **`ngsw-config.json` `/api/**` data group goes live for the first time under `cloud`.** Under `production` the API base is an absolute host, so the pattern never matched. With the relative `/api` base it now caches GET responses (chat messages, `/api/chat/chats/by-connection`, `/api/connection/connections/active`, discovery reads) for up to 1 h with a 5 s timeout fallback to stale data. That conflicts with the angular-pwa skill rule "never cache /discovery/*, /chat/*", with ephemeral chat, and cached responses survive logout. Fix: narrow or remove the data group, or exclude `/api/chat`, `/api/discovery`, `/api/user`, `/api/connection`; decide which GETs, if any, may be served stale.
+   Affects: T119/T120 (before the stack goes public); T124 (first deploy and phone test); a small frontend follow-up ticket for `ngsw-config.json`.
+
+3. **nginx version disclosure.** No `server_tokens off;`, so the `Server` header and default error pages show the nginx version. Consider `absolute_redirect off;` as well (redirects behind a proxy can leak the internal port).
+   Affects: T117 (optional) or T120 (Caddy edge).
+
+4. **No browser security headers** (`X-Content-Type-Options`, `Referrer-Policy`, frame-ancestors/CSP). Caddy is the natural single place. Caveat for later: an `add_header` inside a location drops any server-level `add_header` lines in nginx.
+   Affects: T120.
+
+5. **`.dockerignore` should also exclude `.env*`** as a defensive measure so a stray env file in `src/frontend` can never be copied into the build stage.
+   Affects: T117 (optional).
+
+6. **Base images are unpinned** (`node:22-alpine`, `nginx:alpine`), so rebuilds are not reproducible. Pin to a version or digest in CI.
+   Affects: T122.
+
+7. **T119 healthcheck for `web` must use busybox `wget` against `127.0.0.1`**, not `curl` and not `localhost` (the Dockerfile comment already says so).
+   Affects: T119.

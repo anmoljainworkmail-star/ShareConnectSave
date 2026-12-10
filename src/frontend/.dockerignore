@@ -1,0 +1,11 @@
+# Keep the build context small and the build reproducible: the image build runs its own
+# `npm ci`, so host-installed modules (possibly built for Windows) must never leak in.
+node_modules
+dist
+.angular
+.git
+.vscode
+.scratch
+*.md
+Dockerfile
+.dockerignore

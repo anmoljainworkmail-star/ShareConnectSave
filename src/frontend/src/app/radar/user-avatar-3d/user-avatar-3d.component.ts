@@ -9,6 +9,7 @@ import {
   BufferGeometry,
   CapsuleGeometry,
   CircleGeometry,
+  Color,
   ConeGeometry,
   DirectionalLight,
   Group,
@@ -20,6 +21,7 @@ import {
   PerspectiveCamera,
   Scene,
   SphereGeometry,
+  TorusGeometry,
   WebGLRenderer
 } from 'three';
 
@@ -30,16 +32,83 @@ import {
 // the radar visual variety (not every discovered user rendered as an
 // identical clone) without claiming to represent that person's real gender --
 // the distinction is a skirt-shaped lower body vs. separate legs, the same
-// minimal, abstract convention restroom pictograms use, not a skin-tone or
-// other identity marker. If a future ticket wants this to reflect a real
-// attribute, closing that gap means deliberately changing the backend
-// contract AND the privacy rule above -- a product decision, not a frontend
-// styling change -- not quietly repurposing this preset index to mean
-// something it doesn't.
+// minimal, abstract convention restroom pictograms use. If a future ticket
+// wants this to reflect a real attribute, closing that gap means deliberately
+// changing the backend contract AND the privacy rule above -- a product
+// decision, not a frontend styling change -- not quietly repurposing this
+// preset index to mean something it doesn't.
 type AvatarPreset = 'a' | 'b';
 
 function presetFor(userId: number): AvatarPreset {
   return userId % 2 === 0 ? 'a' : 'b';
+}
+
+// Seeded pseudo-random number generator (mulberry32).
+//
+// The problem: we want every discovered user to look different, but the
+// backend sends no appearance data, and Math.random() would give the same
+// person a new face on every poll cycle -- the avatar would flicker into a
+// stranger each refresh. Analogy: a dealer shuffling a deck gets a different
+// order each time, but if you hand them the same "shuffle recipe" number, they
+// always produce the identical order. A seeded PRNG is that recipe: same
+// seed in, same sequence of "random" numbers out, every time, on every
+// device. Seeded with the userId, the same person always renders the same
+// look, and no server field is needed.
+function mulberry32(seed: number): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = state;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+// Palettes are plain data (Open/Closed, O): adding a color is one array
+// entry, with no change to the drawing code. Skin tones span the full
+// Fitzpatrick-style range on purpose, so the radar does not default to
+// rendering everyone as one tone.
+const SKIN_TONES = [0xffdfc4, 0xf5c9a6, 0xe0ac69, 0xc68642, 0x8d5524, 0x5c3a21] as const;
+const HAIR_COLORS = [0x1c1917, 0x3b2314, 0x6a4a2f, 0x9a3412, 0xd6b370, 0x4338ca, 0x9d174d] as const;
+const TOP_COLORS = [0xef4444, 0xf97316, 0xfacc15, 0x10b981, 0x06b6d4, 0x3b82f6, 0x8b5cf6, 0xec4899, 0xf8fafc] as const;
+const BOTTOM_COLORS = [0x1e293b, 0x334155, 0xa68a64, 0x0f766e, 0x3730a3, 0x111827, 0x7f1d1d] as const;
+const SHOE_COLORS = [0xffffff, 0x111827, 0xef4444, 0xfacc15, 0x38bdf8] as const;
+
+interface AvatarLook {
+  skin: number;
+  hair: number;
+  top: number;
+  bottom: number;
+  shoes: number;
+  accent: number;
+  longSleeves: boolean;
+}
+
+// Decorative only, like AvatarPreset above: appearance is derived from the
+// userId seed, NOT from anything the person chose or the server knows. It is
+// a visual-variety device, not a representation of that user. If real,
+// user-chosen avatars are wanted later, the right route is a profile field
+// the user sets themselves, not inferring a look from any other attribute.
+function lookFor(userId: number): AvatarLook {
+  // Multiplying by a large odd constant spreads consecutive ids (1, 2, 3...)
+  // far apart in seed space, so neighbouring users don't get near-identical
+  // looks.
+  const rand = mulberry32(Math.imul(userId + 1, 0x9e3779b1));
+  const pick = <T>(list: readonly T[]): T => list[Math.floor(rand() * list.length)];
+
+  const top = pick(TOP_COLORS);
+  // Accent must differ from the top, or the belt vanishes into the shirt.
+  const accent = pick(TOP_COLORS.filter(color => color !== top));
+  return {
+    skin: pick(SKIN_TONES),
+    hair: pick(HAIR_COLORS),
+    top,
+    bottom: pick(BOTTOM_COLORS),
+    shoes: pick(SHOE_COLORS),
+    accent,
+    longSleeves: rand() < 0.4
+  };
 }
 
 const WAVE_DURATION_MS = 1300;
@@ -149,7 +218,7 @@ export class UserAvatar3dComponent implements OnInit, OnChanges, OnDestroy {
     fillLight.position.set(-1.5, 1, -1);
     scene.add(fillLight);
 
-    const figure = this.buildFigure(presetFor(this.userId));
+    const figure = this.buildFigure(presetFor(this.userId), lookFor(this.userId));
     scene.add(figure);
 
     this.scene = scene;
@@ -161,211 +230,244 @@ export class UserAvatar3dComponent implements OnInit, OnChanges, OnDestroy {
   // Builds one small standing humanoid from primitive geometries -- boxes/
   // capsules/cones/spheres, nothing downloaded or pre-modeled (see the
   // "procedural, not a downloaded asset" decision this ticket was scoped
-  // to). A face (eyes), neck, hands, feet and a ground shadow are what turn
-  // "a sphere on a capsule" into something that actually reads as a person
-  // standing on the map rather than an abstract shape. Grouped with a
-  // shoulder pivot for the right arm specifically, so the wave animation can
-  // rotate just that pivot rather than reaching into the mesh.
-  private buildFigure(preset: AvatarPreset): Group {
+  // to). Skin tone, hair, outfit colors and sleeve length all come from the
+  // seeded AvatarLook, so every discovered user is visibly a different
+  // person. Grouped with a shoulder pivot for the right arm specifically, so
+  // the wave animation can rotate just that pivot rather than reaching into
+  // the mesh.
+  private buildFigure(preset: AvatarPreset, look: AvatarLook): Group {
     const isPresetB = preset === 'b';
-    // violet-700 / violet-800 -- close enough to read as "the same family of
-    // figure" but distinct enough that two different discovered users don't
-    // look like identical clones standing next to each other.
-    const clothingColor = isPresetB ? 0x6d28d9 : 0x5b21b6;
-    // violet-50 -- a light, clearly-stylized tone kept deliberately far from
-    // clothingColor in both hue and lightness so head/hands read as a
-    // distinct body part at a glance even at this small a render size. Not a
-    // skin-tone choice meant to represent any real person (see this file's
-    // header comment on the privacy reasoning behind both presets).
-    const skinColor = 0xf5f3ff;
-    const eyeColor = 0x1e1b4b; // indigo-950
     const group = new Group();
 
     // metalness: 0 on every body material, explicitly -- MeshStandardMaterial
     // defaults to metalness 0.5, which under a single directional light
-    // produces the shiny, chrome-like highlight that was the single biggest
-    // reason this read as "a robot" rather than "a person": metal reflects
-    // its environment in hard specular highlights, skin/fabric scatter light
-    // softly. A fully non-metallic (matte) material is what any stylized/toy-
+    // produces the shiny, chrome-like highlight that reads as "a robot":
+    // metal reflects its environment in hard specular highlights, skin/fabric
+    // scatter light softly. A fully matte material is what any stylized/toy-
     // like character render uses instead.
-    const clothingMaterial = this.track(new MeshStandardMaterial({ color: clothingColor, roughness: 0.8, metalness: 0 }));
-    const skinMaterial = this.track(new MeshStandardMaterial({ color: skinColor, roughness: 0.75, metalness: 0 }));
-    const eyeMaterial = this.track(new MeshBasicMaterial({ color: eyeColor }));
-    const hairMaterial = this.track(new MeshStandardMaterial({ color: 0x2e1065, roughness: 0.85, metalness: 0 })); // violet-950
-    const faceLineMaterial = this.track(new MeshBasicMaterial({ color: eyeColor }));
+    const matte = (color: number, roughness = 0.8): MeshStandardMaterial =>
+      this.track(new MeshStandardMaterial({ color, roughness, metalness: 0 }));
 
-    // Segment counts well above the geometric minimum (e.g. 32 vs the
-    // previous 20 on the head, 12/20 vs 4/8 on the capsules) -- a visibly
-    // faceted, low-poly surface is a second strong "mechanical" cue; a
-    // smoothly curved one reads as organic even though it's still a simple
-    // primitive underneath.
+    const skinMaterial = matte(look.skin, 0.7);
+    const topMaterial = matte(look.top);
+    const bottomMaterial = matte(look.bottom);
+    const shoeMaterial = matte(look.shoes, 0.6);
+    const accentMaterial = matte(look.accent, 0.6);
+    const hairMaterial = matte(look.hair, 0.85);
+
+    // Derived tints, computed from the skin color instead of hand-picked per
+    // tone -- a nose needs to be a touch darker and cheeks a touch warmer
+    // than the face on EVERY skin tone, which a fixed pink/brown would get
+    // wrong on either the lightest or the darkest end of the palette.
+    const skinColor = new Color(look.skin);
+    const noseMaterial = matte(skinColor.clone().multiplyScalar(0.9).getHex(), 0.7);
+    const cheekMaterial = matte(skinColor.clone().lerp(new Color(0xe11d48), 0.3).getHex(), 0.8);
+
+    // MeshBasicMaterial ignores lights -- right for the tiny features (pupils,
+    // eye highlights, mouth) that should stay crisp and readable at 56px
+    // rather than going muddy in shadow.
+    const pupilMaterial = this.track(new MeshBasicMaterial({ color: 0x1c1917 }));
+    const scleraMaterial = this.track(new MeshBasicMaterial({ color: 0xffffff }));
+    const mouthMaterial = this.track(new MeshBasicMaterial({ color: 0x9f1239 }));
+
+    // Segment counts well above the geometric minimum -- a visibly faceted,
+    // low-poly surface is a strong "mechanical" cue; a smoothly curved one
+    // reads as organic even though it's still a simple primitive underneath.
     const head = new Mesh(this.track(new SphereGeometry(0.25, 32, 32)), skinMaterial);
     head.position.y = 1.54;
+    // Slightly taller than wide -- a perfectly round head is a ball; a
+    // gently ovoid one reads as a face.
+    head.scale.set(0.97, 1.04, 1);
     group.add(head);
 
-    // A full face, not just eyes -- two dot eyes on an otherwise bare,
-    // perfectly smooth white sphere is a near-universal ROBOT design trope
-    // (think of any simple sci-fi droid head); eyebrows and a mouth are what
-    // push the same head toward "person" instead. All on the sphere's front
-    // hemisphere (positive Z, toward camera.lookAt's side of the figure).
-    const eyeGeometry = this.track(new SphereGeometry(0.032, 10, 10));
-    const leftEye = new Mesh(eyeGeometry, eyeMaterial);
-    leftEye.position.set(-0.095, 1.57, 0.215);
-    group.add(leftEye);
-    const rightEye = new Mesh(eyeGeometry, eyeMaterial);
-    rightEye.position.set(0.095, 1.57, 0.215);
-    group.add(rightEye);
+    // Ears -- flattened spheres on the sides, mostly buried in the head so
+    // only a rounded bump shows.
+    const earGeometry = this.track(new SphereGeometry(0.05, 12, 12));
+    for (const side of [-1, 1]) {
+      const ear = new Mesh(earGeometry, skinMaterial);
+      ear.scale.set(0.45, 1, 0.8);
+      ear.position.set(side * 0.243, 1.535, 0);
+      group.add(ear);
+    }
 
-    const eyebrowGeometry = this.track(new BoxGeometry(0.09, 0.018, 0.02));
-    const leftEyebrow = new Mesh(eyebrowGeometry, faceLineMaterial);
-    leftEyebrow.position.set(-0.095, 1.625, 0.21);
-    group.add(leftEyebrow);
-    const rightEyebrow = new Mesh(eyebrowGeometry, faceLineMaterial);
-    rightEyebrow.position.set(0.095, 1.625, 0.21);
-    group.add(rightEyebrow);
+    // Eyes built in three layers (white, iris, highlight), each nudged a
+    // hair further forward than the last so they never z-fight. A single
+    // flat dot is the classic "droid" eye; the white-of-the-eye plus a bright
+    // catch-light is what makes a face look alive instead of painted on.
+    const scleraGeometry = this.track(new SphereGeometry(0.04, 16, 16));
+    const irisGeometry = this.track(new SphereGeometry(0.026, 14, 14));
+    const glintGeometry = this.track(new SphereGeometry(0.009, 8, 8));
+    for (const side of [-1, 1]) {
+      const x = side * 0.095;
+      const sclera = new Mesh(scleraGeometry, scleraMaterial);
+      sclera.scale.set(1, 1.1, 0.5);
+      sclera.position.set(x, 1.57, 0.216);
+      group.add(sclera);
+      const iris = new Mesh(irisGeometry, pupilMaterial);
+      iris.scale.set(1, 1.1, 0.6);
+      iris.position.set(x, 1.57, 0.231);
+      group.add(iris);
+      const glint = new Mesh(glintGeometry, scleraMaterial);
+      glint.position.set(x + 0.01, 1.58, 0.243);
+      group.add(glint);
 
-    const mouth = new Mesh(this.track(new BoxGeometry(0.1, 0.022, 0.02)), faceLineMaterial);
-    mouth.position.set(0, 1.47, 0.225);
-    group.add(mouth);
+      // Eyebrows in the hair color (not a separate black line) with the
+      // inner end tilted up a few degrees -- a flat brow reads neutral/stern,
+      // a slight upward inner tilt reads friendly.
+      const brow = new Mesh(this.track(new BoxGeometry(0.085, 0.02, 0.02)), hairMaterial);
+      brow.position.set(x, 1.628, 0.208);
+      brow.rotation.z = side * -0.1;
+      group.add(brow);
 
-    // Hair on BOTH presets, in two different cuts -- a bald, bare-scalp head
-    // was the other half of the "robot head" read; giving everyone some hair
-    // (not just preset 'b') also avoids implying hair itself is the gender
-    // signal, with the skirt/legs split below doing that decorative work
-    // instead (see this file's header comment).
+      // Cheek blush -- a flattened sphere slightly warmer than the skin.
+      const cheek = new Mesh(this.track(new SphereGeometry(0.04, 12, 12)), cheekMaterial);
+      cheek.scale.set(1.2, 0.8, 0.3);
+      cheek.position.set(side * 0.145, 1.502, 0.197);
+      group.add(cheek);
+    }
+
+    const nose = new Mesh(this.track(new SphereGeometry(0.03, 14, 14)), noseMaterial);
+    nose.scale.set(0.9, 1, 0.9);
+    nose.position.set(0, 1.525, 0.242);
+    group.add(nose);
+
+    // A smile: the top half of a torus (a ring), flipped upside-down so the
+    // arc dips in the middle. One thin curved line does more for "friendly
+    // face" than any flat box mouth can.
+    const smile = new Mesh(this.track(new TorusGeometry(0.048, 0.01, 8, 24, Math.PI)), mouthMaterial);
+    smile.rotation.z = Math.PI;
+    smile.position.set(0, 1.5, 0.232);
+    group.add(smile);
+
+    // Hair cap sits on the crown only (theta limited so the hairline lands
+    // above the eyebrows). An earlier, deeper cap wrapped past the head's
+    // equator and covered the eyes entirely -- the face is the whole point.
+    const cap = new Mesh(
+      this.track(new SphereGeometry(0.266, 28, 20, 0, Math.PI * 2, 0, Math.PI * 0.37)),
+      hairMaterial
+    );
+    cap.position.y = 1.545;
+    group.add(cap);
+
     if (isPresetB) {
-      // Fuller/longer coverage.
-      const hair = new Mesh(
-        this.track(new SphereGeometry(0.27, 24, 18, 0, Math.PI * 2, 0, Math.PI / 1.7)),
-        hairMaterial
-      );
-      hair.position.y = 1.57;
-      group.add(hair);
-    } else {
-      // Short-cropped coverage -- just a cap over the crown.
-      const hair = new Mesh(
-        this.track(new SphereGeometry(0.255, 24, 18, 0, Math.PI * 2, 0, Math.PI / 2.6)),
-        hairMaterial
-      );
-      hair.position.y = 1.6;
-      group.add(hair);
+      // Longer cut: an ellipsoid behind the head falling toward the
+      // shoulders. Its front edge stays well behind the face plane (z < 0.15),
+      // so it frames the face instead of covering it.
+      const back = new Mesh(this.track(new SphereGeometry(0.27, 24, 18)), hairMaterial);
+      back.scale.set(1, 1.3, 0.8);
+      back.position.set(0, 1.42, -0.07);
+      group.add(back);
     }
 
     // No separate neck cylinder -- a distinct, straight-edged cylindrical
     // "joint" between two rounded shapes is exactly the kind of hard
     // mechanical seam that reads as robotic. Overlapping the head directly
-    // into the torso's top (negative gap) blends the two into one
-    // continuous silhouette instead, the low-poly-character equivalent of
-    // not drawing a visible hinge where a real neck would be.
-    const torso = new Mesh(this.track(new CapsuleGeometry(0.25, 0.46, 8, 16)), clothingMaterial);
+    // into the torso's top blends the two into one continuous silhouette.
+    const torso = new Mesh(this.track(new CapsuleGeometry(0.25, 0.46, 8, 16)), topMaterial);
     torso.position.y = 1.03;
     group.add(torso);
 
-    // Small rounded shoulder joints -- without these, each arm capsule meets
-    // the torso in a visible hard seam (another classic "action figure"
-    // tell); a sphere the same radius as the arm, centered on the shoulder
-    // pivot, fills that seam into a smooth, continuous curve instead.
-    const shoulderGeometry = this.track(new SphereGeometry(0.1, 16, 16));
-    const leftShoulder = new Mesh(shoulderGeometry, clothingMaterial);
-    leftShoulder.position.set(-0.3, 1.24, 0);
-    group.add(leftShoulder);
-    const rightShoulder = new Mesh(shoulderGeometry, clothingMaterial);
-    rightShoulder.position.set(0.3, 1.24, 0);
-    group.add(rightShoulder);
+    // Belt / sash in a contrasting accent color -- splits the outfit into
+    // two clearly different colored blocks (top vs bottom) plus one accent,
+    // the basic three-color rule most stylized outfits follow.
+    const belt = new Mesh(this.track(new TorusGeometry(0.254, 0.022, 10, 32)), accentMaterial);
+    belt.rotation.x = Math.PI / 2;
+    belt.position.y = 0.82;
+    group.add(belt);
 
-    // Preset 'b': a cone-shaped lower body (skirt silhouette) + bare feet.
-    // Preset 'a': two separate legs ending in small rounded shoes. See this
-    // file's header comment -- purely a decorative shape difference, not a
-    // real-data-derived one. Shoes are a squashed SPHERE on both presets, not
-    // a box -- a flat-faced cube is the other shape (besides a plain
-    // cylinder) that reads most as "machine part" rather than "foot."
-    const shoeMaterial = this.track(new MeshStandardMaterial({ color: 0x1e1b4b, roughness: 0.8, metalness: 0 })); // indigo-950
+    // Small rounded shoulder joints -- without these, each arm capsule meets
+    // the torso in a visible hard seam; a sphere the same radius as the arm,
+    // centered on the shoulder pivot, fills that seam into a smooth curve.
+    const shoulderGeometry = this.track(new SphereGeometry(0.1, 16, 16));
+    for (const side of [-1, 1]) {
+      const shoulder = new Mesh(shoulderGeometry, topMaterial);
+      shoulder.position.set(side * 0.3, 1.24, 0);
+      group.add(shoulder);
+    }
+
+    // Preset 'b': a cone-shaped lower body (skirt silhouette) over short bare
+    // legs. Preset 'a': two separate trouser legs. Both end in rounded
+    // sneakers (a squashed SPHERE, not a box -- a flat-faced cube reads as
+    // "machine part" rather than "foot"). See this file's header comment --
+    // the shape difference is decorative, not real-data-derived.
+    const footGeometry = this.track(new SphereGeometry(0.085, 14, 14));
     if (isPresetB) {
-      const skirt = new Mesh(this.track(new ConeGeometry(0.33, 0.48, 24)), clothingMaterial);
+      const skirt = new Mesh(this.track(new ConeGeometry(0.33, 0.48, 24)), bottomMaterial);
       skirt.position.y = 0.47;
       group.add(skirt);
 
-      const footGeometry = this.track(new SphereGeometry(0.075, 14, 14));
-      const leftFoot = new Mesh(footGeometry, skinMaterial);
-      leftFoot.scale.set(1, 0.7, 1.3);
-      leftFoot.position.set(-0.1, 0.06, 0.04);
-      group.add(leftFoot);
-      const rightFoot = new Mesh(footGeometry, skinMaterial);
-      rightFoot.scale.set(1, 0.7, 1.3);
-      rightFoot.position.set(0.1, 0.06, 0.04);
-      group.add(rightFoot);
+      const legGeometry = this.track(new CapsuleGeometry(0.055, 0.2, 6, 12));
+      for (const side of [-1, 1]) {
+        const leg = new Mesh(legGeometry, skinMaterial);
+        leg.position.set(side * 0.1, 0.17, 0);
+        group.add(leg);
+      }
     } else {
       const legGeometry = this.track(new CapsuleGeometry(0.095, 0.42, 8, 16));
-      const leftLeg = new Mesh(legGeometry, clothingMaterial);
-      leftLeg.position.set(-0.13, 0.43, 0);
-      group.add(leftLeg);
-      const rightLeg = new Mesh(legGeometry, clothingMaterial);
-      rightLeg.position.set(0.13, 0.43, 0);
-      group.add(rightLeg);
-
       // Hip joints -- same reasoning as the shoulder spheres above, blending
       // the leg-into-torso seam.
       const hipGeometry = this.track(new SphereGeometry(0.1, 16, 16));
-      const leftHip = new Mesh(hipGeometry, clothingMaterial);
-      leftHip.position.set(-0.13, 0.72, 0);
-      group.add(leftHip);
-      const rightHip = new Mesh(hipGeometry, clothingMaterial);
-      rightHip.position.set(0.13, 0.72, 0);
-      group.add(rightHip);
-
-      // Squashed, elongated spheres -- a rounded shoe shape instead of a
-      // flat-sided box.
-      const footGeometry = this.track(new SphereGeometry(0.09, 14, 14));
-      const leftFoot = new Mesh(footGeometry, shoeMaterial);
-      leftFoot.scale.set(1, 0.55, 1.4);
-      leftFoot.position.set(-0.13, 0.05, 0.05);
-      group.add(leftFoot);
-      const rightFoot = new Mesh(footGeometry, shoeMaterial);
-      rightFoot.scale.set(1, 0.55, 1.4);
-      rightFoot.position.set(0.13, 0.05, 0.05);
-      group.add(rightFoot);
+      for (const side of [-1, 1]) {
+        const leg = new Mesh(legGeometry, bottomMaterial);
+        leg.position.set(side * 0.13, 0.43, 0);
+        group.add(leg);
+        const hip = new Mesh(hipGeometry, bottomMaterial);
+        hip.position.set(side * 0.13, 0.72, 0);
+        group.add(hip);
+      }
+    }
+    for (const side of [-1, 1]) {
+      const foot = new Mesh(footGeometry, shoeMaterial);
+      foot.scale.set(1, 0.55, 1.4);
+      foot.position.set(side * (isPresetB ? 0.1 : 0.13), 0.05, 0.05);
+      group.add(foot);
     }
 
+    // Bare forearms with short sleeves, or full sleeves, chosen per person
+    // by the seed. The arm capsule is skin-colored and a shorter capsule in
+    // the top color is layered over its upper part to read as a sleeve --
+    // composition (one more child mesh) instead of a second arm model.
+    const armMaterial = look.longSleeves ? topMaterial : skinMaterial;
     const armGeometry = this.track(new CapsuleGeometry(0.08, 0.36, 8, 16));
+    const sleeveGeometry = this.track(new CapsuleGeometry(0.088, 0.1, 8, 16));
     const handGeometry = this.track(new SphereGeometry(0.085, 14, 14));
 
-    const leftArmPivot = new Group();
-    leftArmPivot.position.set(-0.3, 1.24, 0);
-    // A small resting tilt, not a perfectly straight vertical drop -- arms
-    // held dead straight down at the sides is a "soldier at attention"/
-    // mannequin pose; a slight outward angle reads as a relaxed, natural
-    // stance instead. IDLE_ARM_TILT_Z is reused below for the right arm's
-    // own rest pose (see updateWave).
-    leftArmPivot.rotation.z = -IDLE_ARM_TILT_Z;
-    const leftArm = new Mesh(armGeometry, clothingMaterial);
-    leftArm.position.y = -0.19;
-    leftArmPivot.add(leftArm);
-    const leftHand = new Mesh(handGeometry, skinMaterial);
-    leftHand.position.y = -0.4;
-    leftArmPivot.add(leftHand);
-    group.add(leftArmPivot);
+    const buildArmPivot = (side: -1 | 1): Group => {
+      const pivot = new Group();
+      pivot.position.set(side * 0.3, 1.24, 0);
+      // A small resting tilt, not a perfectly straight vertical drop -- arms
+      // held dead straight down at the sides is a "soldier at attention"/
+      // mannequin pose; a slight outward angle reads as a relaxed stance.
+      // IDLE_ARM_TILT_Z is reused in updateWave for the waving arm's rest.
+      pivot.rotation.z = side * IDLE_ARM_TILT_Z;
+      const arm = new Mesh(armGeometry, armMaterial);
+      arm.position.y = -0.19;
+      pivot.add(arm);
+      if (!look.longSleeves) {
+        const sleeve = new Mesh(sleeveGeometry, topMaterial);
+        sleeve.position.y = -0.02;
+        pivot.add(sleeve);
+      }
+      const hand = new Mesh(handGeometry, skinMaterial);
+      hand.position.y = -0.4;
+      pivot.add(hand);
+      return pivot;
+    };
+
+    group.add(buildArmPivot(-1));
 
     // The arm that waves -- rotated by playWave()/updateWave() below, not
     // posed here. Positioned at the shoulder (not the arm's own center) so
     // rotating this pivot swings the whole arm like a real shoulder joint,
     // the same hierarchical-transform idea any skeletal rig uses, just with
     // one bone instead of a full skeleton.
-    const rightArmPivot = new Group();
-    rightArmPivot.position.set(0.3, 1.24, 0);
-    rightArmPivot.rotation.z = IDLE_ARM_TILT_Z;
-    const rightArm = new Mesh(armGeometry, clothingMaterial);
-    rightArm.position.y = -0.19;
-    rightArmPivot.add(rightArm);
-    const rightHand = new Mesh(handGeometry, skinMaterial);
-    rightHand.position.y = -0.4;
-    rightArmPivot.add(rightHand);
+    const rightArmPivot = buildArmPivot(1);
     group.add(rightArmPivot);
     this.rightArmPivot = rightArmPivot;
 
     // A soft contact shadow directly beneath the figure's own feet -- a
     // real (if simple) 3D grounding cue that lives IN the scene, not a flat
-    // CSS ring wrapped around the whole dot the way the previous version
-    // did (exactly what read as "inside a circle" rather than "standing").
+    // CSS ring wrapped around the whole dot.
     const shadow = new Mesh(
       this.track(new CircleGeometry(0.34, 24)),
       this.track(new MeshBasicMaterial({ color: 0x000000, transparent: true, opacity: 0.28 }))

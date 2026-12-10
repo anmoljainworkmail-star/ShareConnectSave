@@ -2590,3 +2590,773 @@ reason to build a backend call that doesn't exist.
 - [ ] `IDENTITY_MISMATCH` allows an immediate retry with a new selfie, no client-side attempt cap
 - [ ] Does not block or redirect away from Discovery/Radar at any point — this screen is reachable
       only from Profile/Settings, never inserted into the onboarding or Discovery flow
+
+---
+
+## Phase 20 — Oracle Cloud Deployment (Bonus, beyond the original 96 tasks)
+
+Goal: take Karwan from "runs on the Tech Lead's laptop" to "reachable on a public HTTPS URL, updated
+automatically on every push to `main`," using only free tiers. Decisions already made (do not
+re-litigate in tickets): hosting on OCI Always Free, on the x86 `VM.Standard.E2.1.Micro` shape
+(1 GB) as decided in Plan B below (the original Ampere A1 / ARM64 target is a later upgrade, not the
+starting point); SQL Server stays SQL Server — it needs roughly 2 GB of RAM at minimum (more than the
+1 GB host has) and has no ARM64 image for a later ARM host, so the four SQL-backed databases run on
+the Azure SQL Database free offer instead of in a container on the VM; public name
+`karwan.duckdns.org` (DuckDNS, no domain purchase);
+Caddy is the only public door (automatic Let's Encrypt TLS); CI/CD is GitHub Actions on GitHub-hosted
+runners with images in GHCR; CD reaches the VM over a Tailscale tunnel so SSH is never exposed to the
+internet. Free-tier figures (OCI, Azure, Tailscale, GitHub) are from memory — every ticket that
+depends on one must re-verify it against the vendor's current page at execution time.
+
+**Plan B — Micro host (decided 2026-12-03).** Plain English: the plan was to rent the big free ARM
+server (up to 2 OCPU / 12 GB on the Always Free allowance), but Oracle's free ARM pool in the home
+region (ap-hyderabad-1) was full: about 590 launch attempts over about 40 hours all failed with "Out of
+host capacity", and Pay-As-You-Go (which raises placement priority) and an Azure VM were both declined.
+So the pipeline is built on the small free x86 machine that is always available (`Karwan-micro`,
+`VM.Standard.E2.1.Micro`, 1/8 OCPU burstable, 1 GB, Ubuntu 24.04 x86_64, 50 GB boot volume, reserved IP
+129.225.94.34), and moving to a bigger host later must be a *configuration change, not a rewrite*. The
+contract every ticket in this phase follows (details in `.claude/notes/phase20-micro-plan-b.md`):
+- **Architecture is a variable.** Images build for `linux/amd64` by default; the Dockerfile shape stays
+  multi-arch-capable (build stage on `$BUILDPLATFORM`, runtime stage on `$TARGETPLATFORM`). The CI
+  variable `PLATFORMS` defaults to `linux/amd64`; adding `linux/arm64` later is opt-in (and only then
+  needs QEMU). The EF migration bundle's runtime identifier is a variable too (`linux-x64` now).
+- **What runs is a variable.** Compose profiles select it: always-on (no profile, the "slice"): `caddy`,
+  `web`, `api-gateway`, `user-service`; profile `full`: discovery, connection, chat, rating,
+  notification, report, admin, `kafka`, `kafka-init`, `mongodb`, `redis`; profile `jobs`:
+  `user-service-migrate`. `COMPOSE_PROFILES` comes from the deploy `.env` (empty on the Micro, `full` on a
+  bigger host). One compose file serves both sizes; non-slice services keep their exact service names.
+- **The deploy target is a variable.** `DEPLOY_HOST` and `DEPLOY_USER` are CI environment
+  secrets/variables, never hardcoded in workflows or scripts. Moving hosts = change those, move the
+  reserved IP, run the same pipeline.
+- **Memory is budgeted for 1 GB.** 2 GB swap file on the host, `mem_limit` on every container (starting
+  values caddy 48m, web 32m, api-gateway 160m, user-service 224m; tune with `docker stats`), nothing is
+  ever built on the VM (CI builds, the VM only pulls from GHCR), and Kafka/MongoDB/Redis never run on it.
+- **Kafka is absent on the Micro**, so user-service must tolerate a missing broker. It has no outbox: it
+  calls the Kafka producer directly (fire-and-forget), so `user.verified` events are dropped and logged
+  on the slice (a known gap until an outbox exists); requests must keep working. Verified in code, not
+  assumed (T116).
+- **CI builds all nine services (it proves the pipeline); CD deploys only what `COMPOSE_PROFILES`
+  selects**, and health gating/rollback cover only started services. T124 verifies the slice end to end;
+  Kafka-dependent flows (chat, notifications, discovery, ratings) are out of scope until `full` runs.
+
+Two kinds of ticket live here. **[MANUAL]** tickets are console/CLI steps the Tech Lead runs by hand
+(creating an account, clicking through a cloud console); their deliverable is a verified outcome, not
+code, so `/start-task` is skipped. **[CODE]** tickets go through the normal `/start-task` →
+`/review-task` flow. Repo facts these specs rely on (verified 2026-11-14): the gateway's routes are
+service-prefixed with no `/api` prefix (`/user/**`, `/discovery/**`, `/connection/**`, `/chat/**`,
+`/rating/**`, `/notification/**`, `/report/**`, `/admin/**`); SignalR hubs are reached through the
+gateway at `/chat/hubs/chat` and `/notification/hubs/notifications`; SQL-backed services are
+user-service (.NET, EF Core, no auto-migrate at startup), and discovery, connection and rating
+(Java, Flyway on startup); chat, report and admin use MongoDB; there is no frontend container or
+Dockerfile yet; `src/infra/docker-compose.yml` is dev-only (`:dev` images, every port published,
+`Development` environment, dev default secrets, Bitnami Kafka).
+
+### T111 — [MANUAL] OCI Account, Network & Host VM
+
+**Service:** `infra`
+**Language:** N/A
+**Depends on:** none
+
+**Spec:**
+Create the cloud machine and the network around it.
+- Create or verify the Oracle Cloud account. Pick the home region deliberately (it cannot be changed
+  later; choose the one nearest your users). Decide whether to upgrade to Pay-As-You-Go: it stays free
+  within Always Free limits and avoids both idle-instance reclaim and "out of capacity" failures —
+  record the decision. Outcome (Plan B): home region `ap-hyderabad-1`; PAYG declined to keep cost
+  capped at zero, which is why the ARM VM could not be placed.
+- Create compartment `karwan` and a VCN with internet connectivity (VCN wizard) and one public subnet.
+- Security list ingress: TCP 80 and 443 from `0.0.0.0/0`; TCP 22 only from your current public IP
+  (temporary — removed in T114). Nothing else.
+- Reserve a public IP (Networking → Reserved public IPs).
+- Create the host instance `Karwan-micro`: shape `VM.Standard.E2.1.Micro` (AMD, 1/8 OCPU burstable,
+  1 GB, Always Free), image Canonical Ubuntu 24.04 (x86_64 build), boot volume 50 GB (the minimum is
+  about 47 GB; this keeps room in the 200 GB Always Free block allowance for a later 100 GB ARM boot
+  volume), your SSH public key, public subnet, ephemeral public IP at creation (swapped next).
+- Attach the reserved IP to the instance's VNIC (replace the ephemeral IP: remove the public IP from the
+  primary private IP first, then assign the reserved one — a private IP can hold only one public IP).
+- Create `docs/deploy/RUNBOOK.md` with a "Values" table (region, instance OCID, reserved public IP,
+  VM username, PAYG decision). No secrets.
+- Optional upgrade path (not required for this phase): an Always Free ARM VM `karwan-vm`
+  (`VM.Standard.A1.Flex`, up to 2 OCPU / 12 GB — verify the current allowance, ticket text once said
+  4 OCPU / 24 GB and Oracle's docs now say 2 / 12) created with `scripts/deploy/retry-launch.sh`
+  (distinct name so its existence guard does not mistake the Micro for it). If it ever lands: move the
+  reserved IP, change `DEPLOY_HOST`, set `PLATFORMS`/`COMPOSE_PROFILES` — no pipeline rewrite.
+
+**Acceptance criteria:**
+- [ ] Instance `Karwan-micro` is Running on shape `VM.Standard.E2.1.Micro`
+- [ ] `ssh ubuntu@<reserved-ip>` works from the Tech Lead's machine and `uname -m` prints `x86_64`
+- [ ] The public IP shown on the VNIC is the *reserved* one, not ephemeral
+- [ ] Security list allows 80/443 from anywhere and 22 only from the Tech Lead's IP
+- [ ] `docs/deploy/RUNBOOK.md` records region, OCID, reserved IP, the PAYG decision and the Plan B host choice
+
+---
+
+### T112 — [MANUAL] VM Bootstrap: Docker, Deploy User, Host Firewall
+
+**Service:** `infra`
+**Language:** N/A
+**Depends on:** T111
+
+**Spec:**
+Turn the blank Ubuntu machine into a Docker host.
+- `apt update && apt upgrade`; set timezone UTC; enable `unattended-upgrades`.
+- Create user `deploy` (no password, key login, member of group `docker`) and directory
+  `/opt/karwan` owned by `deploy`. The `docker` group is root-equivalent — note it as an accepted,
+  documented risk.
+- Install Docker Engine + the compose plugin from Docker's official apt repository for the host's
+  architecture (amd64 on the Micro; derive it from `dpkg --print-architecture` rather than typing it,
+  so the same steps work unchanged on a later ARM host). Never `docker build` on this host (1/8 OCPU):
+  CI builds images, the VM only pulls them.
+- `/etc/docker/daemon.json`: `json-file` log driver with `max-size` 10m and `max-file` 3, so
+  container logs cannot fill the disk.
+- Host firewall: Oracle's Ubuntu images ship iptables rules that reject everything except SSH
+  *even when the OCI security list allows it*. Insert ACCEPT rules for TCP 80 and 443 above the
+  REJECT rule and persist them (`netfilter-persistent save`).
+- Create a 2 GB swap file (`fallocate`, `chmod 600`, `mkswap`, `swapon`, an `/etc/fstab` entry) and set
+  `vm.swappiness=10`. On a 1 GB host swap is part of the memory budget, not just a safety net: it absorbs
+  the transient spike of the migration job (T116/T123) and keeps the kernel's out-of-memory killer from
+  picking a container at random; the low swappiness means it is used only under real pressure.
+- Disable SSH password authentication.
+
+**Acceptance criteria:**
+- [ ] `docker run --rm hello-world` succeeds as `deploy` without sudo (its output names the `amd64` image)
+- [ ] `docker compose version` prints v2.x
+- [ ] `swapon --show` lists a 2 GB swap file that survives a reboot, `sysctl vm.swappiness` prints 10, and `free -h` shows about 1 GB RAM plus the swap
+- [ ] `docker info` shows the json-file log driver with rotation options
+- [ ] `sudo iptables -S` shows ACCEPT for 80 and 443 and the rules survive a reboot
+- [ ] `/opt/karwan` exists, owned by `deploy`
+- [ ] Password SSH login is rejected
+
+---
+
+### T113 — [MANUAL] DuckDNS Name
+
+**Service:** `infra`
+**Language:** N/A
+**Depends on:** T111
+
+**Spec:**
+Give the reserved IP a human name.
+- Sign in at duckdns.org (GitHub or Google account); create subdomain `karwan` (if taken, record
+  the fallback name chosen — every later ticket reads it from `SITE_ADDRESS`, never hardcodes it).
+- Set the subdomain's IP to the reserved IP from T111. Store the DuckDNS token in a password
+  manager only (never in the repo); it is needed only if the IP ever changes.
+- Verify resolution from outside the corporate network (`nslookup karwan.duckdns.org 1.1.1.1` and
+  `8.8.8.8`). If the corporate network blocks dynamic-DNS domains, do the one-time setup from a
+  personal network; fallback name `<ip-with-dashes>.sslip.io` is documented in the runbook.
+- End-to-end reachability test: on the VM run a throwaway web server on port 80, open
+  `http://karwan.duckdns.org` from a phone on mobile data, then stop the server. This proves the
+  name, the OCI security list and the host iptables rules all line up before Caddy exists.
+
+**Acceptance criteria:**
+- [ ] `nslookup karwan.duckdns.org` returns the reserved IP from two public resolvers
+- [ ] The throwaway page loads over mobile data via the DuckDNS name
+- [ ] Throwaway server stopped; nothing listens on port 80
+- [ ] Final `SITE_ADDRESS` value recorded in `docs/deploy/RUNBOOK.md`; token not stored in the repo
+
+---
+
+### T114 — [MANUAL] Tailscale Private Admin Path (Close Public SSH)
+
+**Service:** `infra`
+**Language:** N/A
+**Depends on:** T112
+
+**Spec:**
+Replace "SSH open to the internet" with "SSH only inside a private network."
+- Create a tailnet (sign in with GitHub). Install Tailscale on the Tech Lead's laptop and on the VM.
+- Edit the tailnet policy file (ACL) *before* tagging the VM: `tagOwners` for `tag:prod` and
+  `tag:ci` (owner: the Tech Lead's account); an `acls` rule allowing `tag:ci` → `tag:prod:22`; an
+  `ssh` rule allowing `tag:ci` and the Tech Lead's own devices to SSH to `tag:prod` as user `deploy`
+  (Tailscale SSH, so no SSH keys live in GitHub). Enable MagicDNS.
+- On the VM: `sudo tailscale up --ssh --advertise-tags=tag:prod`; disable key expiry for the VM.
+- Create an OAuth client with the `auth_keys` write scope restricted to `tag:ci`; save its client ID
+  and secret in the password manager for T121.
+- Verify `ssh deploy@<vm-magicdns-name>` works from the laptop over the tailnet.
+- Only then remove the TCP 22 ingress rule from the OCI security list. Document the break-glass path
+  (OCI console → instance → console connection) in case Tailscale breaks.
+
+**Acceptance criteria:**
+- [ ] `ssh deploy@<magicdns-name>` works from the laptop with no public port 22
+- [ ] `ssh deploy@<reserved-ip>` from outside the tailnet times out
+- [ ] ACL file in the runbook (copy committed to `docs/deploy/tailscale-acl.hujson`) grants `tag:ci` only SSH to `tag:prod`
+- [ ] OAuth client exists, scoped to `tag:ci`; credentials stored only in the password manager
+- [ ] VM key expiry disabled; break-glass path written in the runbook
+
+---
+
+### T115 — [MANUAL] Azure SQL Free Databases
+
+**Service:** `infra`
+**Language:** N/A
+**Depends on:** T111
+
+**Spec:**
+Provide SQL Server databases without running SQL Server on the VM (SQL Server needs roughly 2 GB of RAM
+at minimum, more than the 1 GB host has, and has no ARM64 image for a later ARM host). The slice
+(T119) exercises only `UserServiceDb`; the other three are still created now so the `full` profile has
+them when a bigger host exists. The firewall rule below is on the reserved IP, not on the VM, so moving
+to a bigger host later keeps it working.
+- Create an Azure account and resource group `karwan-rg`. Create one logical SQL server in the Azure
+  region closest to the OCI region (cross-cloud latency is paid on every query), with SQL
+  authentication and a strong admin password.
+- Create four databases from the portal using **Apply free offer**: `UserServiceDb`,
+  `DiscoveryServiceDb`, `ConnectionServiceDb`, `RatingServiceDb`. Set the free-limit behaviour to
+  *auto-pause until next month* (zero-cost, never auto-bills). Re-verify the offer's current limits
+  (databases per subscription, monthly vCore-seconds, storage) and record them.
+- Set each database's auto-pause delay to the shortest value the portal allows and record it in the
+  runbook. The delay is how long a database stays awake (and keeps spending the free allowance) after
+  its last query; the default may be as long as an hour. T116's idle-aware design budgets awake time
+  against this number.
+- Networking: public endpoint on; one firewall rule allowing only the OCI reserved IP; "Allow Azure
+  services" off.
+- Confirm from the VM that port 1433 of `<server>.database.windows.net` is reachable (`nc -vz`) and,
+  if a `sqlcmd` build for the host's architecture is available, that a login works.
+- Record connection-string *templates* (with `Encrypt=True;TrustServerCertificate=False;Connection
+  Timeout=60`) in the runbook; passwords live only in the password manager / GitHub secret (T121).
+- Record the cold-start fact: a paused free database needs roughly 30–60 s to resume on first
+  connect — T116 makes the services tolerate it.
+
+**Acceptance criteria:**
+- [ ] Four free-offer databases exist with the exact names above and the auto-pause behaviour set
+- [ ] Each database's auto-pause delay is set to the portal's minimum and the value is recorded in the runbook
+- [ ] Firewall allows only the reserved OCI IP
+- [ ] `nc -vz <server>.database.windows.net 1433` succeeds from the VM, and a login attempt from an unlisted network is refused by the firewall
+- [ ] Runbook records the verified free-offer limits and the connection-string templates (no passwords)
+
+---
+
+### T116 — [CODE] Cloud Database Resilience & Migration Job
+
+**Service:** `user-service, discovery-service, connection-service, rating-service, infra`
+**Language:** .NET, Java, YAML
+**Depends on:** T115
+
+**Spec:**
+Make the SQL-backed services survive a database that sleeps, let it actually sleep, and decide how
+schemas get created.
+- user-service (and any other .NET service with a SQL `DbContext`): enable EF Core
+  `EnableRetryOnFailure` (max 5 retries, max delay 30 s) and a configurable command timeout of at
+  least 60 s, driven by configuration/env, so a paused database resuming does not crash startup or
+  fail the first requests.
+- discovery, connection, rating (Spring Boot + Hikari + Flyway): in the `docker` profile (or a new
+  `cloud` profile) set a Hikari connection timeout and initialization-fail-timeout that tolerate a
+  60 s resume, and a small `maximum-pool-size` (the free tier has a low concurrent-worker cap).
+  Also `minimum-idle: 0`, no keepalive, and a `max-lifetime` below Azure's idle-connection cut
+  (about 25 minutes — verify), so the pool never opens connections on a timer.
+- Idle-aware background work (Option A, decided 2026-11-14). Plain English: a serverless free
+  database is like a shop that switches its lights off when it is empty, but charges for every
+  minute the lights are on, and only switches them off after a long quiet spell (the auto-pause
+  delay). A timer that knocks on the door every second keeps the lights on all month and spends the
+  free allowance in days. So nobody knocks on a timer: real work arrives through a delivery hatch (a
+  nudge right after a commit) and routine housekeeping is swept once a night. Technically:
+  - connection-service and rating-service outbox relays (the only SQL outbox relays; each service
+    writes outbox rows only through its `OutboxServiceImpl`) become push-first: the `IOutboxService`
+    implementation publishes a small in-process Spring event after saving the row, and a
+    `@TransactionalEventListener(phase = AFTER_COMMIT)` in the relay drains pending rows
+    immediately, in its own transaction (`REQUIRES_NEW`), off the request thread (a single-thread
+    executor that coalesces bursts). Events still reach Kafka within about a second, because the
+    business commit has already woken the database.
+  - The existing `@Scheduled(fixedDelay = 500)` stays only as a safety net (it covers a crash between
+    commit and nudge), plus one drain at application start. Its interval becomes
+    `fixedDelayString=${outbox.relay.safety-poll-ms}` (env `OUTBOX_RELAY_SAFETY_POLL_MS`); the
+    local/dev default stays 500 so the dev stack behaves exactly as today; the cloud value is
+    86400000 (24 h).
+  - `ConnectionExpiryScheduler` (polls SQL every 60 s today) becomes configurable by env: local
+    default unchanged at 60 s; in the cloud it runs once a day in the same maintenance window as the
+    existing 03:00 pruners. Every read path that could show a connection request past its deadline
+    must treat it as expired lazily (verify; add the smallest deadline check to the read query where
+    missing) so a late sweep is invisible to users.
+  - discovery-service's `BleTokenCleanupTask` (every 90 s, deletes expired BLE seeds from SQL; env
+    `BLE_CLEANUP_INTERVAL_MS`) is a further SQL timer: its cloud value is 86400000 (24 h), and BLE
+    seed lookups must ignore expired seeds on read (verify) so a late purge is invisible.
+  - One wake per day per database: the pruners (cron `0 0 3 * * *`) stay, and every cloud-side daily
+    job (safety drain, expiry sweep, BLE purge) runs in that same window. No timer or health check
+    may touch SQL outside it.
+  - Container health checks must not touch the database: Java services enable Spring's probe groups
+    (`management.endpoint.health.probes.enabled=true`) and the production compose healthcheck calls
+    `/actuator/health/liveness` (T119); plain `/actuator/health` stays unchanged. The .NET `/health`
+    endpoints return Ok without database access, so nothing changes there.
+  - Budget (from memory — verify at execution): the free offer's ~100,000 vCore-seconds a month at a
+    0.5 vCore minimum is ~55 hours of awake time, and a database stays awake for the whole
+    auto-pause delay after each query, so the budget is roughly 1–2 wakes a day at a 60-minute delay
+    or ~7 a day at 15 minutes (T115 records the delay actually set). Background work uses at most one
+    wake a day; user traffic gets the rest.
+- user-service has EF migrations but nothing applies them at startup. Produce a one-shot
+  *migration job*: an EF migrations bundle built self-contained for a runtime identifier given by a
+  build argument `RID` (default `linux-x64` for the Micro host; `linux-arm64` for a later ARM host, always
+  matching the image platform chosen by `PLATFORMS`), packaged in a
+  tiny image `karwan-user-service-migrate`, run by the deploy script (T123) *from the VM* (the only
+  allowlisted IP) before the new version starts. It is the largest transient memory user on the 1 GB
+  host (about 256 MB), so it gets its own `mem_limit` (T119) and relies on swap. Java services keep running Flyway at startup
+  (existing behaviour). Record in the ticket that running DDL under the app's own login is a
+  consciously deferred risk (see the PROGRESS.md backlog item on prod migration strategy).
+- No broker on the Micro (Plan B). Plain English: user-service publishes `user.verified` directly, with
+  no outbox table (that is a later phase's job). `Produce()` only queues the message locally and
+  returns, so a missing broker should only mean the event is later logged as failed and lost; it must
+  never crash the service, hang a request thread or fail the health check. user-service must therefore
+  start, pass its health check and serve requests with no Kafka broker reachable. Verify this against
+  `KafkaUserVerifiedEventPublisher` and the producer configuration in `Program.cs`; do not assume
+  (check the producer's queue and message-timeout settings so a long outage cannot exhaust memory on the
+  1 GB host). If it currently crashes or blocks, fix it here and record the fix.
+- Everything is environment-driven; no connection string, timeout or runtime identifier is hardcoded.
+
+**Acceptance criteria:**
+- [ ] With the database paused, starting each SQL-backed service eventually succeeds (retry/timeout visible in logs) instead of exiting
+- [ ] With no Kafka broker reachable, user-service starts, passes `/health`, completes a request that publishes `user.verified` (the request succeeds, the failed publish is logged once the delivery times out), and its memory stays bounded during a long broker outage
+- [ ] The migration image's `RID` is a build argument defaulting to `linux-x64` (and builds with `linux-arm64` too)
+- [ ] The migration job image applies all user-service migrations against an empty database and is idempotent on re-run
+- [ ] With the safety poll set to 24 h, an event written by connection-service or rating-service reaches Kafka within a few seconds
+- [ ] Killing a service between commit and nudge loses no event: the next start-up drain (or safety poll) delivers it
+- [ ] With default values the local dev stack behaves unchanged (relay still ticks at 500 ms, expiry at 60 s, BLE cleanup at 90 s)
+- [ ] A connection request past its deadline is shown as expired on read even before the nightly sweep has run, and an expired BLE seed is ignored on lookup before the nightly purge
+- [ ] No database query is issued by any timer or health check outside the 03:00 window (verified from service logs and/or a database-side query count)
+- [ ] After traffic stops, each Azure database reaches Paused within the auto-pause delay plus a margin and stays paused until the next window or user traffic, observed over 24 h in the Azure portal, with the "free amount remaining" figure recorded before and after
+- [ ] No hardcoded connection strings, timeouts or secrets were added
+- [ ] Existing local `docker-compose.yml` workflow still works unchanged
+
+---
+
+### T117 — [CODE] Frontend Container (nginx) & Cloud Build Configuration
+
+**Service:** `frontend`
+**Language:** Angular, Dockerfile, nginx
+**Depends on:** none
+
+**Spec:**
+Package the Angular PWA as an image the VM can run.
+- Add an `angular.json` build configuration `cloud`: production optimization, output hashing, the
+  service worker (`ngsw-config.json`), and `process.env.API_BASE_URL` defined as the relative path
+  `"/api"` (same origin as the page, so no CORS and no hardcoded host). Other defines (map, Google
+  client ID, chat lifetime) match the existing `production` configuration. Do not modify the
+  existing `production`, `tunnel` or `tunnel-prod` configurations.
+- `src/frontend/Dockerfile`, multi-stage: build stage `FROM --platform=$BUILDPLATFORM node:<version
+  Angular requires>-alpine` running `npm ci` and `ng build --configuration cloud`; runtime stage
+  `nginx:alpine` serving `dist/.../browser`.
+- `src/frontend/nginx.conf`: SPA fallback (`try_files $uri $uri/ /index.html`); `Cache-Control:
+  no-cache` for `index.html`, `ngsw.json`, `ngsw-worker.js`, `safety-worker.js`; long immutable
+  cache for hashed assets; gzip; a `/healthz` endpoint returning 200; listens on port 80 (internal
+  network only).
+- `src/frontend/.dockerignore` (node_modules, dist, .angular).
+- Build-time injection stays the mechanism (esbuild `define`); nothing is read at runtime.
+
+**Acceptance criteria:**
+- [ ] `docker build` of the frontend image succeeds
+- [ ] A deep link such as `/profile` returns `index.html` with HTTP 200
+- [ ] `ngsw.json` and `index.html` are served with `no-cache`; hashed JS/CSS with long-lived cache headers
+- [ ] The built JavaScript contains the string `/api` as the API base and contains no `localhost:8080`
+- [ ] `/healthz` returns 200
+- [ ] `ng build` for `production`, `development` and `tunnel-prod` configurations is unchanged
+
+---
+
+### T118 — [CODE] Multi-Arch-Ready Dockerfiles
+
+**Service:** `all backend services`
+**Language:** Dockerfile
+**Depends on:** none
+
+**Spec:**
+Make every backend image buildable for the platform chosen by one variable — `linux/amd64` by default
+(the Micro host) and `linux/arm64` later (a bigger ARM host) — quickly on an x86 CI runner.
+- In each of the nine backend Dockerfiles, pin the *build* stage to the runner's own architecture
+  (`FROM --platform=$BUILDPLATFORM ... AS build`) so `dotnet publish` and `mvn package` run natively;
+  only the final runtime stage is built for the requested `--platform` (`linux/amd64` by default, so on
+  an x86 runner nothing is emulated at all; `linux/arm64` works the same way, with QEMU only for that
+  opt-in case). This is safe because a framework-dependent .NET publish and a Spring Boot jar are
+  architecture-independent — verify no RID-specific native assets are copied.
+- Confirm the runtime base images are multi-arch (`mcr.microsoft.com/dotnet/aspnet:9.0`,
+  `eclipse-temurin:21-jre-alpine`) and that `curl` (used by the compose healthchecks) is present in
+  each runtime stage.
+- Add `.dockerignore` coverage. The five Java services build with context `src/services`, where a per-service
+  `.dockerignore` is ignored (Docker reads `.dockerignore` only from the build-context root), so add a single
+  `src/services/.dockerignore` (`bin/`, `obj/`, `target/`, `.git`, `node_modules`). The .NET services build with
+  their own folder as context, so each keeps (or gains) a per-service `.dockerignore` (`bin/`, `obj/`, `.git`).
+- Without the `$BUILDPLATFORM` pin, a cross-platform build runs its build stage under CPU emulation and
+  takes many times longer. It does not matter for the default amd64 build on an x86 runner, but it is
+  what keeps the later move to ARM cheap — record measured local build times for amd64 and, once, for
+  arm64 (with and without the pin).
+
+**Acceptance criteria:**
+- [ ] `docker buildx build --platform linux/amd64 --load` succeeds for all nine backend services and `docker image inspect --format '{{.Architecture}}'` prints `amd64` for each
+- [ ] `docker buildx build --platform linux/arm64 --load` succeeds for at least one .NET and one Java service and prints `arm64` (the upgrade path stays open)
+- [ ] The build stage of each Dockerfile uses `--platform=$BUILDPLATFORM`
+- [ ] `curl` is present in every runtime image (healthchecks keep working)
+- [ ] `src/services/.dockerignore` exists and excludes `bin/`, `obj/`, `target/`, `.git` and `node_modules`; each .NET service has its own `.dockerignore`
+- [ ] Existing `docker compose build` on the Tech Lead's x86 machine still works
+
+---
+
+### T119 — [CODE] Production Compose Stack
+
+**Service:** `infra`
+**Language:** YAML
+**Depends on:** T116, T117, T118
+
+**Spec:**
+A production topology file, standalone — not an override of the dev file — at
+`src/infra/prod/docker-compose.prod.yml`, plus `src/infra/prod/.env.prod.example`.
+- Services: `web`, `api-gateway`, user, discovery, connection, chat, rating, notification, report,
+  admin, `kafka`, `kafka-init` (one-shot topic job, adapted from `kafka-init.sh`), `mongodb`,
+  `redis`. Excluded on purpose: `sqlserver`, `sqlserver-init` (Azure SQL replaces them), `kafka-ui`.
+- Profiles — one file, two sizes (Plan B). Plain English: the compose file describes the whole shop, and a
+  profile says which counters open today. Always-on (no `profiles:` key, the "slice" that fits 1 GB):
+  `web`, `api-gateway`, `user-service` (plus `caddy`, T120). Compose profile `full`: discovery,
+  connection, chat, rating, notification, report, admin, `kafka`, `kafka-init`, `mongodb`, `redis`.
+  Profile `jobs`: `user-service-migrate`. `COMPOSE_PROFILES` is read from `.env` (empty on the Micro,
+  `full` on a bigger host), so moving to a bigger machine is a one-line config change. Consequences to
+  honour: the slice services must not `depends_on` anything in `full` (in particular `user-service` has no
+  `depends_on: kafka`; it keeps its `KAFKA_BOOTSTRAP` pointing at `kafka:9092`, which simply does not
+  resolve while `full` is off — T116 makes that harmless); `api-gateway` depends only on `user-service`
+  (the JWKS endpoint), and gateway `/health` must not probe downstream destinations (verify; YARP
+  answers 502 for routes whose service is not running, which is expected on the slice). Every non-slice
+  service keeps its exact service name (the gateway config hardcodes them).
+- `user-service-migrate`: a one-shot job service, image
+  `ghcr.io/${GHCR_OWNER}/karwan-user-service-migrate:${IMAGE_TAG}` (built in T116), compose profile `jobs`.
+  A plain `docker compose up` never starts it; `deploy.sh` (T123) runs it with
+  `docker compose --profile jobs run --rm user-service-migrate`.
+- Images: `ghcr.io/${GHCR_OWNER}/karwan-<service>:${IMAGE_TAG:?}`; no `build:` blocks; the tag is an
+  immutable git SHA.
+- Networks: `edge` (for the proxy, `web`, `api-gateway`) and `backend` (everything else, plus
+  `api-gateway`). No service has `ports:` (the proxy is added in T120). Datastores are reachable
+  only on `backend`.
+- Kafka: replace `bitnami/kafka:latest` (Bitnami's public images moved to a legacy repository) with
+  a pinned `apache/kafka` tag verified to be multi-arch (amd64 and arm64), KRaft single node, a single
+  *internal* advertised listener (no host listener). Translate the `KAFKA_CFG_*` settings to the
+  `KAFKA_*` names that image uses. Kafka runs only under profile `full`.
+- Runtime: `restart: unless-stopped`; `mem_limit` on every service, as variables with commented
+  defaults: the slice is sized for a 1 GB host (`caddy` 48m, `web` 32m, `api-gateway` 160m,
+  `user-service` 224m, sum about 464m beside the 300-400 MB the OS and Docker daemon need, with a 2 GB
+  swap file behind it; `user-service-migrate` about 256m, transient, relies on swap) and the `full`
+  services carry defaults sized to fit a 12 GB host with headroom (the Always Free ARM allowance);
+  .NET services cap their heap with `DOTNET_GCHeapHardLimit` and use workstation GC so the limit is
+  not a surprise OOM kill; `JAVA_TOOL_OPTIONS=-XX:MaxRAMPercentage=75` for the Java (`full`) services;
+  `ASPNETCORE_ENVIRONMENT=Production`;
+  `SPRING_PROFILES_ACTIVE=docker` (or `cloud` per T116); log rotation inherited from the host
+  daemon config; healthchecks and `depends_on: service_healthy` gates carried over from the dev file.
+- Java service healthchecks (all Java services, for uniformity) call `/actuator/health/liveness`,
+  never `/actuator/health`. Plain English: the plain endpoint asks "is the process alive and can it
+  reach its database?" by running a database query on every check (every 30 s), which would keep a
+  sleeping serverless Azure SQL database awake around the clock; the liveness group asks only "is the
+  process alive?". T116 enables Spring's probe groups. .NET services keep `/health`, the gateway keeps
+  `/health`, and `web` keeps its own `/healthz`.
+- Configuration: every secret is `${VAR:?message}` with no default — in particular
+  `INTERNAL_SERVICE_KEY` (the dev file defaults it to a known string) and `BLE_TOKEN_HMAC_SECRET`.
+  Fix the dev-file inconsistency where report/admin default their Kafka bootstrap to the host
+  listener: in prod every service uses the internal listener. The FCM service-account JSON is mounted
+  from `./secrets/fcm-service-account.json`.
+- `JWT__RSAPRIVATEKEYPEM` is REQUIRED with no default (`${...:?message}`). An empty value makes user-service
+  generate a throwaway signing key at every start, which would invalidate every issued token on every
+  deploy. `JWT_SECRET` is NOT wired into the prod file: the gateway validates tokens against user-service's
+  JWKS endpoint and never reads it (it appears only in the dev override file).
+- Volumes: `user-photos-data` (always); `kafka-data` and `mongodb-data` (only used under profile `full`).
+- Bind mounts: every file or directory the prod compose file bind-mounts (`redis.conf`, `kafka-init.sh`,
+  `mongo-init/`, and the `secrets/` directory that holds the FCM service-account file) lives under
+  `src/infra/prod/` as an adapted copy of its `src/infra/` counterpart, so the whole directory can be copied
+  to the VM as one unit (T123). Nothing is mounted from outside `src/infra/prod/`.
+- `.env.prod.example` lists every variable the stack reads, with a comment on each, and no real
+  value. MongoDB and Redis stay unauthenticated on the private `backend` network for now — record
+  that as an accepted risk and a backlog item, not a silent decision.
+
+**Acceptance criteria:**
+- [ ] `docker compose -f docker-compose.prod.yml --env-file .env config` renders with a filled copy of `.env.prod.example` and fails loudly with any secret missing
+- [ ] No service in the file publishes a host port
+- [ ] No `sqlserver`, `sqlserver-init` or `kafka-ui` service; no `build:` block; no `:latest` or `:dev` tag
+- [ ] Kafka image is a pinned `apache/kafka` tag and topics are created by the init job (both only under profile `full`)
+- [ ] With `COMPOSE_PROFILES` empty, `docker compose config --services` lists only the slice (`web`, `api-gateway`, `user-service`, plus `caddy` once T120 lands); with `COMPOSE_PROFILES=full` it lists the whole stack
+- [ ] Every service has a `mem_limit`, the slice limits sum to 500 MB or less by default, and `user-service` has no `depends_on` on anything in `full`
+- [ ] Every variable referenced in the file appears in `.env.prod.example`
+- [ ] `user-service-migrate` exists under compose profile `jobs`, is not started by `docker compose up`, and runs via `docker compose --profile jobs run --rm user-service-migrate`
+- [ ] `JWT__RSAPRIVATEKEYPEM` has no default (rendering fails when it is missing) and `JWT_SECRET` is not referenced
+- [ ] Every bind-mounted path in the file resolves inside `src/infra/prod/`
+- [ ] Datastore services are attached only to the `backend` network
+- [ ] Every Java service healthcheck calls `/actuator/health/liveness`; none calls `/actuator/health`
+
+---
+
+### T120 — [CODE] Caddy Edge Proxy & Automatic TLS
+
+**Service:** `infra`
+**Language:** YAML, Caddyfile
+**Depends on:** T119, T113, T126
+
+**Spec:**
+The single public door.
+- Add a `caddy` service to `docker-compose.prod.yml`: pinned `caddy:2.x`, publishes `80:80` and
+  `443:443` — the only published ports in the whole stack — on the `edge` network, volumes
+  `caddy_data:/data` (certificates; losing it means re-issuing and risking rate limits) and
+  `caddy_config:/config`. It belongs to the always-on slice (no profile) and carries
+  `mem_limit: ${CADDY_MEM_LIMIT:-48m}` (the image is multi-arch, so it needs no change on a later ARM host).
+- `src/infra/prod/Caddyfile`: global options `email {$ACME_EMAIL}` and
+  `acme_ca {$ACME_CA:https://acme-v02.api.letsencrypt.org/directory}` so the first run can use the
+  Let's Encrypt *staging* endpoint (no rate limit) by env var. Site block `{$SITE_ADDRESS}`:
+  `encode zstd gzip`; `handle_path /api/*` → `reverse_proxy api-gateway:8080` (`handle_path` strips
+  the `/api` prefix because the gateway's routes begin at `/user`, `/chat`, … and have no `/api`
+  segment; WebSockets for SignalR pass through automatically); every other path →
+  `reverse_proxy web:80`; JSON access log to stdout. HTTP→HTTPS redirect is Caddy's default.
+- Same-origin means the gateway's `Cors:AllowedOrigins` stays empty — do not add CORS config.
+- Do not enable HSTS in this ticket (it is irreversible for the browser's cache if the cert setup is
+  wrong); T124 enables it after the first production certificate is confirmed.
+- Validate offline with `caddy validate` (containerized) against the Caddyfile.
+
+**Acceptance criteria:**
+- [ ] `caddy validate` passes for the Caddyfile with sample env values
+- [ ] Compose shows `80` and `443` published by `caddy` only, and `caddy` starts with `COMPOSE_PROFILES` empty (it is part of the slice) with a `mem_limit`
+- [ ] `/api/health` is proxied to the gateway's `/health`; `/` goes to `web`; the `/api` prefix is stripped
+- [ ] The staging/production CA switch is a single env var with a production default
+- [ ] `caddy_data` is a named volume (not a bind to a temp path)
+- [ ] Hostname comes only from `{$SITE_ADDRESS}`; no hostname or IP appears in the repo
+
+---
+
+### T121 — [MANUAL] GitHub Repo, Environment, Secrets & GHCR Access
+
+**Service:** `infra`
+**Language:** N/A
+**Depends on:** T114, T119
+
+**Spec:**
+Wire GitHub to everything it will need, without putting a secret in git.
+- Decide repo visibility. Public: free Actions minutes and free public GHCR images. Private: monthly
+  free minutes and a GHCR storage quota (re-verify both numbers on GitHub's billing page).
+- Settings → Actions: default `GITHUB_TOKEN` permission read-only (workflows elevate per job).
+  Branch protection on `main` requiring the CI check.
+- Create Environment `production` (deployment branch `main`; optionally a required reviewer).
+- Environment *secrets*: `TS_OAUTH_CLIENT_ID`, `TS_OAUTH_SECRET` (from T114); `DEPLOY_HOST` (the VM's
+  MagicDNS name after T114; the reserved IP before it) and `DEPLOY_USER` (`deploy`) — the deploy target
+  lives only here, so moving to a different VM is a change to these two values (replaces the old
+  `VM_TAILNET_HOST` name); `PROD_ENV_FILE` (the whole production `.env`, generated from
+  `.env.prod.example`: JWT RSA key pair via `openssl`, `BLE_TOKEN_HMAC_SECRET` and
+  `INTERNAL_SERVICE_KEY` via `openssl rand -hex 32`, the four Azure SQL connection strings from T115,
+  `SITE_ADDRESS`, `ACME_EMAIL`, `ACME_CA` set to the staging URL for the first run);
+  `FCM_SERVICE_ACCOUNT_B64` (base64 of the service-account JSON); `GHCR_PULL_TOKEN` (a PAT with
+  `read:packages`) only if the packages are private. Environment *variables*: `GHCR_OWNER`
+  (lowercase owner name), `PLATFORMS` (`linux/amd64`; add `linux/arm64` only when an ARM host exists)
+  and `COMPOSE_PROFILES` (empty on the Micro slice; `full` on a bigger host). `PROD_ENV_FILE` also
+  carries the `mem_limit` variables from T119 (1 GB defaults).
+- After the first image push (T122) link each GHCR package to the repo and grant the repo write
+  access so `GITHUB_TOKEN` can push (Package settings → Manage Actions access).
+- Google Cloud Console: add `https://karwan.duckdns.org` to the OAuth client's *Authorized
+  JavaScript origins* (the client ID is baked into `angular.json`). Firebase console: add the domain
+  under authorized domains if Firebase Auth is used.
+
+**Acceptance criteria:**
+- [ ] Environment `production` exists with every secret and the `GHCR_OWNER`, `PLATFORMS` and `COMPOSE_PROFILES` variables listed in the Spec, and the deploy host/user exist only as `DEPLOY_HOST`/`DEPLOY_USER`
+- [ ] `PROD_ENV_FILE` contains no placeholder values; secrets were generated, not typed from memory
+- [ ] Default workflow token permission is read-only; `main` requires the CI check
+- [ ] The Google OAuth client lists the production origin
+- [ ] No secret value appears anywhere in the repo or its history
+
+---
+
+### T122 — [CODE] CI Workflow (Test, Build, Push to GHCR)
+
+**Service:** `infra`
+**Language:** YAML
+**Depends on:** T117, T118
+
+**Spec:**
+`.github/workflows/ci.yml` — build once, test once, publish an immutable image per commit.
+- Triggers: `pull_request`, and `push` to `main`. Path filters decide which service groups changed
+  (a change under `shared-java-lib` rebuilds every Java service; each .NET service and the frontend
+  are independent).
+- Test jobs run only the tests that exist and report "no tests" visibly instead of failing. Do **not**
+  add tests here (the project's testing phase, T081–T086, owns that). The Angular project currently
+  has only `ng test` (Karma, needs a browser) and no `test:unit` script: run `test:unit` when it
+  exists, otherwise skip with a notice and still run the production build as a compile check.
+- Image jobs (matrix of the ten images: nine backend + `web`, plus the user-service migration image
+  from T116): Buildx; log in to GHCR with `GITHUB_TOKEN`; build the platforms in the `PLATFORMS`
+  variable (default `linux/amd64`, built natively on the x86 runner with no emulation; QEMU is set up
+  only when `PLATFORMS` includes a non-native platform such as `linux/arm64`, so moving to ARM needs a
+  variable change, not a workflow edit); CI builds all the images even though CD deploys only the
+  slice, because building everything is what proves the pipeline; **push only on
+  `main`** (PRs build but do not push); tags `ghcr.io/<owner>/karwan-<service>:<sha7>` and `:main`;
+  the OCI label `org.opencontainers.image.source` set to the repo URL (this is what links the package
+  to the repo); build cache via `type=gha` scoped per service; the frontend builds with
+  `--configuration cloud`.
+- Unchanged services: a service whose path filter reports no change is NOT rebuilt. Its current `:main`
+  image is retagged to `<sha7>` with `docker buildx imagetools create`, so every service has an image
+  for every deployed SHA and the single `IMAGE_TAG` used by the compose file (T119) always resolves.
+  The very first run (no `:main` image exists yet) builds every service.
+- Least privilege: top-level `permissions: contents: read`; `packages: write` only on the push job.
+  Cancel superseded PR runs (concurrency). Pin each third-party action to a version (verify the
+  current major versions at implementation time).
+- Write the pushed tag into the job summary; this is the artifact the CD workflow deploys.
+
+**Acceptance criteria:**
+- [ ] A PR touching one service builds only that service's image and does not push
+- [ ] A push to `main` publishes `karwan-<service>:<sha7>` for every changed service, as `linux/amd64` by default, and setting `PLATFORMS` to include `linux/arm64` produces that platform too with no workflow edit
+- [ ] Missing test suites are reported, not failed; no test files were added by this ticket
+- [ ] Workflow permissions are read-only except the push job; no secrets other than `GITHUB_TOKEN` used
+- [ ] Published packages are linked to the repository (source label present)
+- [ ] Unchanged services are skipped by the path filters
+- [ ] Every service has an image tagged `<sha7>` for each deployed commit (unchanged ones retagged from `:main`, not rebuilt); the first run builds all images
+
+---
+
+### T123 — [CODE] CD Workflow & Deploy Script (Health-Gated, Auto-Rollback)
+
+**Service:** `infra`
+**Language:** YAML, Bash
+**Depends on:** T114, T119, T121, T122
+
+**Spec:**
+`.github/workflows/deploy.yml` and `src/infra/prod/deploy.sh`.
+- Triggers: `workflow_run` of CI completing successfully on `main`, and `workflow_dispatch` with an
+  input `tag` (redeploy or roll back to any earlier image). Environment `production`; concurrency
+  group `deploy-prod` with no cancellation (two deploys must never interleave).
+- Steps: join the tailnet with the official Tailscale GitHub Action using the OAuth client and
+  `tag:ci` (the runner becomes an ephemeral device that disappears afterward); verify the VM is
+  reachable at `DEPLOY_HOST` as `DEPLOY_USER` (both come from the environment, never hardcoded in the
+  workflow or the script); copy the WHOLE `src/infra/prod/` directory (compose file, `Caddyfile`, `deploy.sh`, `redis.conf`, `kafka-init.sh`, `mongo-init/`, `secrets/`) to `/opt/karwan` on the VM;
+  write `.env` from `PROD_ENV_FILE` plus `IMAGE_TAG`, `GHCR_OWNER` and `COMPOSE_PROFILES` (mode 600) and
+  the FCM secret file; run `deploy.sh <tag>` over Tailscale SSH as `DEPLOY_USER`.
+- `deploy.sh` (`set -euo pipefail`, idempotent): save the currently deployed tag as `.previous_tag`;
+  log in to GHCR when a pull token is provided; `docker compose pull` (pulls only the images of the
+  profiles selected by `COMPOSE_PROFILES`, so the 1 GB slice never downloads Kafka or the Java
+  services); run the user-service migration job (T116) and fail the deploy if it fails; log `free -m`
+  before and after it so a memory-pressure kill is diagnosable on the small host;
+  `docker compose up -d --remove-orphans`; wait up to a bounded time for every container *started by
+  the selected profiles* to pass its healthcheck; on timeout, re-deploy
+  `.previous_tag` once and exit non-zero; on success prune images older than the last two tags and
+  print a summary.
+- Final smoke test from the workflow: `curl -fsS https://$SITE_ADDRESS/` and
+  `curl -fsS https://$SITE_ADDRESS/api/health` must both succeed (skipped, with a notice, while the
+  staging CA is active).
+
+**Acceptance criteria:**
+- [ ] A merge to `main` deploys the new SHA with no manual step
+- [ ] `workflow_dispatch` with an older tag redeploys that tag
+- [ ] A deliberately broken image (failing healthcheck) triggers an automatic rollback to the previous tag and a failed workflow run
+- [ ] The Tailscale device used by the runner is ephemeral and absent from the admin console after the run
+- [ ] `.env` on the VM is mode 600 and never printed to workflow logs
+- [ ] Re-running `deploy.sh` with the same tag is a no-op that still passes the health gate
+- [ ] With `COMPOSE_PROFILES` empty only the slice is deployed and health-gated; with `COMPOSE_PROFILES=full` the whole stack is — same workflow and script, no edit
+- [ ] Host and user come only from `DEPLOY_HOST`/`DEPLOY_USER`; no address or username is hardcoded in the workflow or `deploy.sh`
+- [ ] Two overlapping deploys are serialized by the concurrency group
+- [ ] After a deploy the entire `src/infra/prod/` directory is on the VM, so every bind-mounted file the compose file references exists
+
+---
+
+### T124 — [MANUAL] First Deploy, Go Public & End-to-End Verification
+
+**Service:** `infra`
+**Language:** N/A
+**Depends on:** T115, T116, T120, T121, T123, T126
+
+**Spec:**
+The moment the app becomes reachable on its public URL. Scope (Plan B): this verifies the *slice* that fits
+the 1 GB Micro host — Caddy, `web`, `api-gateway`, `user-service` and the migration job against Azure
+SQL. Kafka-dependent flows (chat, notifications/FCM push, discovery, ratings) are explicitly out of scope
+until the `full` profile runs on a bigger host; do not mark them failed, mark them "not deployed".
+- Pre-flight checklist: DNS resolves; VM Docker running; ports 80/443 open at both firewall layers;
+  all T121 secrets present; `ACME_CA` set to the Let's Encrypt *staging* URL.
+- Push to `main`; watch CI then CD to completion. First run: the Azure database may need up to a
+  minute to wake; the migration job and health gate must ride through it.
+- Staging phase: confirm Caddy obtained a staging certificate (browser shows an untrusted-issuer
+  warning — expected) and `curl -k https://karwan.duckdns.org/api/health` returns 200.
+- Production phase: change `ACME_CA` to the production URL in `PROD_ENV_FILE`, redeploy, confirm a
+  browser-trusted certificate; then enable HSTS in the Caddyfile via a follow-up commit.
+- Verify from a phone on mobile data (outside every private network): the app loads; Google
+  sign-in works; OTP stub code appears in `docker compose logs user-service`; a user-service request
+  through the gateway reads and writes Azure SQL (the database may wake slowly on the first call); the
+  PWA install prompt appears. Not verified on the slice (needs `COMPOSE_PROFILES=full`): chat WebSocket
+  (`101 Switching Protocols` to `/api/chat/hubs/chat`) and FCM push.
+- Memory headroom check on the host: record `free -m`, `docker stats --no-stream` and swap use while
+  idle and again right after a login; confirm no container was OOM-killed (`docker inspect` shows
+  `OOMKilled=false`; `dmesg` has no out-of-memory lines).
+- Rollback drill: dispatch `deploy.yml` with the previous tag and confirm the previous version is
+  live, then dispatch the latest tag again.
+- Write a troubleshooting table in the runbook for: certificate not issuing, 502 from Caddy, DNS not
+  resolving, Azure database paused/timeouts, container unhealthy.
+
+**Acceptance criteria:**
+- [ ] `https://karwan.duckdns.org` loads with a browser-trusted certificate from mobile data
+- [ ] `https://karwan.duckdns.org/api/health` returns 200
+- [ ] Google sign-in, an OTP flow (stub code in the user-service log), a user-service read/write through the gateway against Azure SQL, and the PWA install prompt were each observed working; chat WebSocket and FCM push are recorded as "not deployed on the slice", not as failures
+- [ ] Idle and post-login memory/swap figures are recorded and no container was OOM-killed
+- [ ] A rollback to the previous tag and back succeeded
+- [ ] HSTS enabled only after the production certificate was confirmed
+- [ ] A port scan from outside shows only 80 and 443 open on the reserved IP
+- [ ] Troubleshooting table and the final URL are recorded in `docs/deploy/RUNBOOK.md`
+
+---
+
+### T125 — [MANUAL + CODE] Backups, Monitoring & Cost Guardrails
+
+**Service:** `infra`
+**Language:** Bash, YAML
+**Depends on:** T124
+
+**Spec:**
+Keep it alive, recoverable and free.
+- `src/infra/prod/backup.sh` run nightly by cron on the VM: `mongodump --archive --gzip` through the
+  mongodb container (only when that container is running — on the Micro slice there is no MongoDB, so the
+  script skips it with a visible notice instead of failing; it applies once `full` runs), a tarball of
+  the `user-photos-data` volume (always), uploaded to an OCI Object Storage
+  bucket (Always Free allowance — re-verify) with a lifecycle rule deleting objects older than 7
+  days. Document a restore drill: restore the Mongo archive into a scratch container and confirm
+  data is readable.
+- Azure SQL: confirm and record the built-in automated backup / point-in-time-restore retention for
+  free-offer databases (verify; do not assume).
+- External uptime monitor (a free service) checking `https://karwan.duckdns.org/api/health`, alerting
+  the Tech Lead's email. The monitor must target the gateway's `/api/health` (answered by the gateway
+  itself with no database access) and never a database-backed endpoint: a monitor that pokes a
+  serverless database every few minutes defeats auto-pause.
+- Memory monitoring (the main failure mode of a 1 GB host is being OOM-killed, not running out of CPU):
+  a small cron/script on the VM that records `free -m` and swap use, and flags any container with
+  `OOMKilled=true` or any out-of-memory line in `dmesg`, alerting the Tech Lead (email) or at minimum
+  writing a clearly named log line the day-two runbook tells you to check.
+- Azure free allowance: record each database's "free amount remaining" (vCore-seconds used) after
+  one week of running, then check it monthly (calendar reminder). If it is trending to run out before
+  month end, find the timer or health check that is keeping the database awake.
+- Cost guardrails: an OCI budget alert and an Azure budget alert at a very low threshold; confirm
+  Azure free-limit behaviour is "auto-pause" (nothing bills silently).
+- Idle-reclaim note: Oracle may reclaim an Always Free instance that stays idle for a week (re-verify
+  the current criteria for the Micro shape); record the Pay-As-You-Go decision from T111 (declined, so
+  this rule applies) and what the instance's normal utilisation looks like.
+- Disk hygiene: a weekly `docker image prune` cron; verify log rotation is capping log size.
+- Extend the runbook with day-two commands: view one service's logs, restart one service, redeploy a
+  tag, and how to check that Caddy is renewing its certificate (it renews itself).
+
+**Acceptance criteria:**
+- [ ] A backup object from the last 24 hours exists in the Object Storage bucket and old ones expire (on the slice: the `user-photos-data` tarball; the Mongo dump is skipped with a notice until `full` runs)
+- [ ] The memory/swap/OOM check exists, ran at least once, and was shown to flag a simulated OOM-killed container or log line
+- [ ] The restore drill was run once and the result recorded
+- [ ] The uptime monitor is live and a test alert reached the Tech Lead
+- [ ] Week-one Azure free-allowance figures are recorded, a monthly check is scheduled, and the uptime monitor targets `/api/health` only
+- [ ] Budget alerts exist on both clouds and Azure behaviour at the free limit is "auto-pause"
+- [ ] Runbook has the day-two command list and the idle-reclaim note
+
+---
+
+### T126 — [CODE] Gateway Real Client IP Behind Caddy
+
+**Service:** `api-gateway`
+**Language:** .NET
+**Depends on:** none
+
+**Spec:**
+Behind Caddy, every request reaches the gateway from the proxy's container address. The IP-partitioned
+rate-limit policies (Google sign-in, token refresh) key on `HttpContext.Connection.RemoteIpAddress` via
+`RateLimitPolicies.ResolveIpKey`, so in production every visitor would share one bucket.
+- Add ASP.NET Core forwarded-headers handling for `X-Forwarded-For` and `X-Forwarded-Proto`, registered
+  first in the gateway's pipeline: before CORS, the rate-limit headers middleware, JWT validation, OTP
+  body buffering and `UseRateLimiter()`.
+- Trust only the proxy: the trusted networks (a CIDR list) and proxies come from configuration or
+  environment variables, defaulting to the private range Docker bridge networks use (`172.16.0.0/12`).
+  Never clear the trusted lists to accept every sender, and never read `X-Forwarded-For` anywhere else in
+  the code.
+- Requests that arrive without forwarded headers (local `docker-compose.yml`, direct calls) behave exactly
+  as before: the partition key is the socket's remote address.
+- Update the comment on `RateLimitPolicies.ResolveIpKey` that says the gateway has no forwarded-headers
+  middleware, so it explains the new rule: the middleware, not the policy, decides which header to believe.
+- No change to YARP routes, transforms, or the downstream services.
+
+**Acceptance criteria:**
+- [ ] Two requests with different `X-Forwarded-For` values from the trusted proxy address are rate-limited in separate buckets (one client cannot exhaust another's allowance)
+- [ ] An `X-Forwarded-For` header sent from an address outside the trusted networks is ignored
+- [ ] `Request.Scheme` is `https` for proxied requests that carry `X-Forwarded-Proto: https`
+- [ ] Requests with no forwarded headers keep the socket remote address as the partition key
+- [ ] Trusted networks come from configuration; no address is hard-coded in code
+- [ ] The existing rate-limit behaviour for the local compose setup is unchanged

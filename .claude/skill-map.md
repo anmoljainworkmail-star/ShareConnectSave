@@ -184,3 +184,23 @@ T109: angular-pwa figma-compliance
 ```
 T110: angular-pwa figma-compliance
 ```
+
+## Phase 20 — Oracle Cloud Deployment (Bonus, beyond the original 96)
+```
+T111:
+T112:
+T113:
+T114:
+T115:
+T116: java-spring-boot dotnet-mvc-controllers
+T117: angular-pwa
+T118:
+T119:
+T120:
+T121:
+T122:
+T123:
+T124:
+T125:
+T126: dotnet-mvc-controllers
+```

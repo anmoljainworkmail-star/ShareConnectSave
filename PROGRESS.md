@@ -254,6 +254,35 @@ with no frontend ever calling it.
 
 ---
 
+## Phase 20 — Oracle Cloud Deployment (Bonus, not part of the original 96-task list)
+
+Goal: a public HTTPS URL (`karwan.duckdns.org`) that updates automatically on every push to
+`main`, on free tiers only: OCI Always Free VM (Plan B: E2.1.Micro x86, 1 GB, thin slice; the free ARM
+VM was unobtainable, so a bigger host later is a config change), Azure SQL free offer (SQL Server needs
+too much RAM for the free VMs), DuckDNS + Caddy for the name and TLS, GitHub Actions + GHCR for CI,
+Tailscale for CD. See `.claude/notes/phase20-micro-plan-b.md`.
+**[MANUAL]** tickets are console steps the Tech Lead runs by hand (skip `/start-task`); **[CODE]**
+tickets use the normal flow. Free-tier numbers are from memory — re-verify when executing.
+
+- [x] T111 — [MANUAL] OCI Account, Network & Host VM _(reserved IP, E2.1.Micro 1 GB x86_64, security list; VM, IP and SSH verified 2026-12-03, budget alert confirmed 2026-12-07)_
+- [x] T112 — [MANUAL] VM Bootstrap _(Docker, deploy user, host iptables 80/443, log rotation, swap; completed and verified after reboot 2026-12-07)_
+- [x] T113 — [MANUAL] DuckDNS Name _(karwan.duckdns.org to the reserved IP, throwaway-page reachability test; done 2026-12-07)_
+- [ ] T114 — [MANUAL] Tailscale Private Admin Path _(tags, ACL, Tailscale SSH, OAuth client, close public port 22)_
+- [ ] T115 — [MANUAL] Azure SQL Free Databases _(4 free-offer DBs, firewall to the OCI IP, auto-pause)_
+- [ ] T116 — [CODE] Cloud Database Resilience & Migration Job _(EF retry, Hikari timeouts, idle-aware outbox/expiry/health so Azure SQL can pause, user-service migration bundle)_
+- [ ] T117 — [CODE] Frontend Container (nginx) & Cloud Build Configuration _(`cloud` config with relative `/api`)_
+- [ ] T118 — [CODE] Multi-Arch-Ready Dockerfiles _(`--platform=$BUILDPLATFORM` build stages, amd64 default, arm64 still buildable)_
+- [ ] T119 — [CODE] Production Compose Stack _(GHCR images, edge/backend networks, apache/kafka, no published ports)_
+- [ ] T120 — [CODE] Caddy Edge Proxy & Automatic TLS _(`handle_path /api/*`, staging-CA switch)_
+- [ ] T121 — [MANUAL] GitHub Repo, Environment, Secrets & GHCR Access _(production environment, PROD_ENV_FILE, Google OAuth origin)_
+- [ ] T122 — [CODE] CI Workflow _(path-filtered test, `PLATFORMS` build amd64 by default, push to GHCR by SHA)_
+- [ ] T123 — [CODE] CD Workflow & Deploy Script _(Tailscale ephemeral runner, health-gated, auto-rollback)_
+- [ ] T124 — [MANUAL] First Deploy, Go Public & End-to-End Verification _(staging then production cert, phone test, rollback drill)_
+- [ ] T125 — [MANUAL + CODE] Backups, Monitoring & Cost Guardrails _(nightly dump to Object Storage, uptime monitor, budget alerts)_
+- [ ] T126 — [CODE] Gateway Real Client IP Behind Caddy _(ForwardedHeaders with a trusted-network list so IP rate limits are per visitor, not per proxy; T120 and T124 depend on it)_
+
+---
+
 ## Post-ship fixes — not part of the original 96-task list
 
 - **[Fixed 2026-09-04] Stale JWT `status` claim on automatic onboarding transition.**

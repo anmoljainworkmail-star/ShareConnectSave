@@ -6,7 +6,18 @@
 # this, the image we ship would drag the entire SDK and our source code into
 # production — bigger attack surface, slower pulls, and source code sitting
 # inside a container anyone with registry access could inspect.
-FROM mcr.microsoft.com/dotnet/sdk:9.0 AS build
+# Pattern: CROSS-COMPILATION (build platform vs target platform).
+# Analogy: a book translator. Docker can produce an image for a different CPU than the one it runs on,
+# but if it does that by emulating the other CPU in software, it re-translates the whole book one
+# sentence at a time, very slowly. Only the final summary actually depends on the target. The output
+# of this stage (a framework-dependent `dotnet publish` folder of .NET DLLs) is portable bytecode that
+# runs on any CPU, so the build stage can always run natively on the machine doing the build
+# ($BUILDPLATFORM), and only the small runtime stage below follows the image's target CPU
+# ($TARGETPLATFORM, chosen by the --platform flag of the build command, never written in this file).
+# Today the VM and the CI runner are both x86, so this changes nothing yet; it keeps a later arm64
+# build cheap. It is safe ONLY while we publish framework-dependent with no `-r` runtime identifier:
+# do not add one here, because that would make the output CPU-specific.
+FROM --platform=$BUILDPLATFORM mcr.microsoft.com/dotnet/sdk:9.0 AS build
 WORKDIR /src
 
 # Docker Layer Caching: copying only the .csproj before `dotnet restore` means

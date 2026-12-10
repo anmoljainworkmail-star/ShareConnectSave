@@ -18,7 +18,16 @@
 # NOTE: the build context for this Dockerfile is `src/services` (the parent
 # of this directory, see docker-compose.yml), not `discovery-service/` alone —
 # see the shared-java-lib step below for why.
-FROM eclipse-temurin:21-jdk AS build
+# Pattern: CROSS-COMPILATION (build platform vs target platform).
+# Analogy: a book translator. Docker can produce an image for a different CPU than the one it runs on,
+# but if it does that by emulating the other CPU in software, it re-translates the whole book one
+# sentence at a time, very slowly. Only the final summary actually depends on the target. The output
+# of this stage (a Spring Boot jar) is portable Java bytecode that runs on any CPU, so the build stage
+# can always run natively on the machine doing the build ($BUILDPLATFORM) and only the small runtime
+# stage below follows the image's target CPU ($TARGETPLATFORM, chosen by the --platform flag of the
+# build command, never written in this file). Today the VM and the CI runner are both x86, so this
+# changes nothing yet; it keeps a later arm64 build cheap.
+FROM --platform=$BUILDPLATFORM eclipse-temurin:21-jdk AS build
 WORKDIR /src
 
 # Local multi-module dependency, not a Maven Central artifact: shared-java-lib

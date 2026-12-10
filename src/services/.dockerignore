@@ -1,0 +1,25 @@
+# Build-context hygiene for the five Java services (T118).
+#
+# Pattern: THE BUILD CONTEXT IS WHAT DOCKER PACKS UP AND SHIPS TO THE BUILDER BEFORE ANY STEP RUNS.
+# Analogy: moving house. Before the movers start, you hand them a pile of boxes. If you hand over
+# the whole garage (every other service's compiled output, IDE folders, git history), they carry it
+# all, even though the recipe only needs a few things.
+#
+# Why this file lives HERE and not inside each Java service: the Java Dockerfiles build with context
+# `src/services` (they also copy shared-java-lib), and Docker reads `.dockerignore` only from the
+# ROOT of the build context. A .dockerignore sitting inside report-service/ or admin-service/ is
+# silently ignored for those builds, so without this file every Java build uploads the other
+# services' bin/ obj/ target/ folders too. This also matters for CI speed (T122): a smaller context
+# means a faster upload and fewer cache invalidations.
+#
+# The `**/` prefix makes each pattern match at any depth, because the context holds many services.
+# The .NET services build with their own folder as the context and keep their own .dockerignore.
+**/bin/
+**/obj/
+**/target/
+**/.git
+**/.vs/
+**/.idea/
+**/.vscode/
+**/*.iml
+**/node_modules

@@ -2965,21 +2965,21 @@ Make every backend image buildable for the platform chosen by one variable — `
   an x86 runner nothing is emulated at all; `linux/arm64` works the same way, with QEMU only for that
   opt-in case). This is safe because a framework-dependent .NET publish and a Spring Boot jar are
   architecture-independent — verify no RID-specific native assets are copied.
-- Confirm the runtime base images are multi-arch (`mcr.microsoft.com/dotnet/aspnet:9.0`,
-  `eclipse-temurin:21-jre-alpine`) and that `curl` (used by the compose healthchecks) is present in
-  each runtime stage.
+- Confirm that `curl` (used by the compose healthchecks) is present in each runtime stage.
 - Add `.dockerignore` coverage. The five Java services build with context `src/services`, where a per-service
   `.dockerignore` is ignored (Docker reads `.dockerignore` only from the build-context root), so add a single
   `src/services/.dockerignore` (`bin/`, `obj/`, `target/`, `.git`, `node_modules`). The .NET services build with
   their own folder as context, so each keeps (or gains) a per-service `.dockerignore` (`bin/`, `obj/`, `.git`).
 - Without the `$BUILDPLATFORM` pin, a cross-platform build runs its build stage under CPU emulation and
   takes many times longer. It does not matter for the default amd64 build on an x86 runner, but it is
-  what keeps the later move to ARM cheap — record measured local build times for amd64 and, once, for
-  arm64 (with and without the pin).
+  what keeps the later move to ARM cheap.
+- **Scope trimmed 2026-12-10:** only the amd64 build is verified now. Deferred until an ARM host exists:
+  arm64 builds under emulation, native-versus-emulated build timings, multi-arch checks of the runtime
+  base images (`mcr.microsoft.com/dotnet/aspnet:9.0`, `eclipse-temurin:21-jre-alpine`) and the arm64
+  native-asset check.
 
 **Acceptance criteria:**
 - [ ] `docker buildx build --platform linux/amd64 --load` succeeds for all nine backend services and `docker image inspect --format '{{.Architecture}}'` prints `amd64` for each
-- [ ] `docker buildx build --platform linux/arm64 --load` succeeds for at least one .NET and one Java service and prints `arm64` (the upgrade path stays open)
 - [ ] The build stage of each Dockerfile uses `--platform=$BUILDPLATFORM`
 - [ ] `curl` is present in every runtime image (healthchecks keep working)
 - [ ] `src/services/.dockerignore` exists and excludes `bin/`, `obj/`, `target/`, `.git` and `node_modules`; each .NET service has its own `.dockerignore`

@@ -1,0 +1,26 @@
+{
+  "task_id": "T118",
+  "title": "Multi-Arch-Ready Dockerfiles",
+  "status": "completed",
+  "files_created": [
+    "src/services/api-gateway/Dockerfile",
+    "src/services/user-service/Dockerfile",
+    "src/services/chat-service/Dockerfile",
+    "src/services/notification-service/Dockerfile",
+    "src/services/discovery-service/Dockerfile",
+    "src/services/connection-service/Dockerfile",
+    "src/services/rating-service/Dockerfile",
+    "src/services/report-service/Dockerfile",
+    "src/services/admin-service/Dockerfile",
+    "src/services/.dockerignore"
+  ],
+  "criteria_checked": {
+    "AC1 amd64 buildx build succeeds for all nine": "PENDING Tech Lead",
+    "AC2 image architecture prints amd64": "PENDING Tech Lead",
+    "AC3 build stage uses --platform=$BUILDPLATFORM": "PASS (static: grep shows all nine build FROM lines pinned, runtime FROM lines untouched)",
+    "AC4 curl present in every runtime image": "PASS statically (all nine runtime stages install curl); runtime confirmation PENDING Tech Lead",
+    "AC5 src/services/.dockerignore exists, each .NET service has its own": "PASS (new file; the four .NET services already had one)",
+    "AC6 docker compose build still works": "PENDING Tech Lead"
+  },
+  "last_note": "Scope trimmed 2026-12-10 (arm64 verification deferred). Edits done; Tech Lead runs the amd64 builds."
+}

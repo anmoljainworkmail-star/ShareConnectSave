@@ -275,7 +275,7 @@ tickets use the normal flow. Free-tier numbers are from memory — re-verify whe
 - [ ] T119 — [CODE] Production Compose Stack _(GHCR images, edge/backend networks, apache/kafka, no published ports)_
 - [ ] T120 — [CODE] Caddy Edge Proxy & Automatic TLS _(`handle_path /api/*`, staging-CA switch)_
 - [ ] T121 — [MANUAL] GitHub Repo, Environment, Secrets & GHCR Access _(production environment, PROD_ENV_FILE, Google OAuth origin)_
-- [ ] T122 — [CODE] CI Workflow _(path-filtered test, `PLATFORMS` build amd64 by default, push to GHCR by SHA)_
+- [x] T122 — [CODE] CI Workflow _(path-filtered test, `PLATFORMS` build amd64 by default, push to GHCR by SHA)_
 - [ ] T123 — [CODE] CD Workflow & Deploy Script _(Tailscale ephemeral runner, health-gated, auto-rollback)_
 - [ ] T124 — [MANUAL] First Deploy, Go Public & End-to-End Verification _(staging then production cert, phone test, rollback drill)_
 - [ ] T125 — [MANUAL + CODE] Backups, Monitoring & Cost Guardrails _(nightly dump to Object Storage, uptime monitor, budget alerts)_

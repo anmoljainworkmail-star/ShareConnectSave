@@ -1,0 +1,475 @@
+# T122 - CI workflow: detect what changed, test what exists, build and publish one
+# immutable image per service per commit.
+#
+# Pattern: SEPARATION OF CI AND CD.
+# Analogy: a factory inspection line vs the delivery truck. This workflow only inspects,
+# assembles and shelves finished products (images in GHCR). It knows nothing about servers.
+# The deploy workflow (T123) is the delivery truck: it picks one shelved serial number
+# (the <sha7> tag from the job summary) and ships it. Either side can be re-run or replaced
+# without touching the other.
+#
+# Pattern: BUILD ONCE, DEPLOY MANY. Nothing is ever rebuilt on the server; the bytes tested
+# here are the bytes that run in production.
+#
+# Pattern: IMMUTABLE TAGS. The deployable tag is the commit's short SHA (a serial number). It
+# is written once and never moved. ":main" is a moving label used ONLY as the "what was the
+# most recent build" pointer for retagging; it is never deployed, and no floating "newest" tag is used.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  # Deliberately NOT pull_request_target: that trigger runs with the base repo's token and
+  # secrets against fork code. Plain pull_request keeps fork PRs read-only.
+
+# Pattern: LEAST PRIVILEGE (tokens). The whole workflow is read-only by default. A job that
+# needs more must ask for it by name, so a compromised test step cannot overwrite packages.
+permissions:
+  contents: read
+
+# Superseded PR runs are cancelled (nobody needs the result of a commit that was just
+# replaced). Runs on main are NEVER cancelled mid-flight: killing an images job half-way
+# could leave a half-published set of tags. They queue instead.
+# Known limit: GitHub keeps only ONE queued run per group, so with three pushes to main in
+# quick succession the middle run is dropped. Because change detection compares each push
+# with its own predecessor, a dropped run can hide a changed service. Re-run the workflow
+# or touch .github/workflows/ci.yml to force a full build if that ever happens.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # ---------------------------------------------------------------------------------------
+  # 1. changes - decide what needs work, and compute run-wide facts exactly once.
+  #
+  # Pattern: CHANGE DETECTION (monorepo path filtering). Analogy: a mechanic who only
+  # services the cars that were actually driven. Saves minutes of a finite free quota and
+  # keeps feedback fast.
+  # ---------------------------------------------------------------------------------------
+  changes:
+    runs-on: ubuntu-latest
+    # pull-requests: read is what the path-filter action needs to list the files of a PR.
+    # Read-only, and only on this job.
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      build: ${{ steps.matrix.outputs.build }}
+      has_build: ${{ steps.matrix.outputs.has_build }}
+      retag: ${{ steps.matrix.outputs.retag }}
+      has_retag: ${{ steps.matrix.outputs.has_retag }}
+      sha7: ${{ steps.facts.outputs.sha7 }}
+      owner: ${{ steps.facts.outputs.owner }}
+      platforms: ${{ steps.facts.outputs.platforms }}
+      qemu: ${{ steps.facts.outputs.qemu }}
+      push: ${{ steps.facts.outputs.push }}
+    steps:
+      # actions/checkout v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # Compute the tag, the lowercase owner and the platform list ONCE here; every later
+      # job reads them from needs.changes.outputs so they can never disagree.
+      - name: Resolve run facts
+        id: facts
+        env:
+          # ARCHITECTURE AS CONFIGURATION: the target CPU is a repository variable, not code.
+          # Moving to an ARM host later is a settings change (add the ARM platform to PLATFORMS).
+          # The literal below is only the fallback when the variable is unset.
+          PLATFORMS_RAW: ${{ vars.PLATFORMS || 'linux/amd64' }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+
+          # 7 chars of the commit SHA = the immutable "serial number" tag.
+          sha7="${GITHUB_SHA::7}"
+
+          # GHCR rejects uppercase in image names, so lowercase the owner.
+          owner="${GITHUB_REPOSITORY_OWNER,,}"
+
+          platforms="$(printf '%s' "$PLATFORMS_RAW" | tr -d '[:space:]')"
+          if [ -z "$platforms" ]; then
+            echo "::error::PLATFORMS resolved to an empty value; set it to a comma separated list such as the default."
+            exit 1
+          fi
+
+          # QEMU emulation is only needed for a platform that differs from the x86 runner.
+          # With the default value nothing is emulated at all.
+          qemu=false
+          IFS=',' read -ra wanted <<< "$platforms"
+          for p in "${wanted[@]}"; do
+            if [ "$p" != "linux/amd64" ]; then
+              qemu=true
+            fi
+          done
+
+          # Only a push to main publishes. PRs build to prove the image compiles, nothing more.
+          push=false
+          if [ "$EVENT_NAME" = "push" ] && [ "$REF" = "refs/heads/main" ]; then
+            push=true
+          fi
+
+          {
+            echo "sha7=$sha7"
+            echo "owner=$owner"
+            echo "platforms=$platforms"
+            echo "qemu=$qemu"
+            echo "push=$push"
+          } >> "$GITHUB_OUTPUT"
+
+      # Third-party action: pinned to a FULL COMMIT SHA (a tag can be moved by the action's
+      # owner; a SHA cannot). dorny/paths-filter v4.0.3
+      - name: Detect changed paths
+        id: filter
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        with:
+          filters: |
+            workflow:
+              - '.github/workflows/ci.yml'
+            java-lib:
+              - 'src/services/shared-java-lib/**'
+              - 'src/services/.dockerignore'
+            admin-service:
+              - 'src/services/admin-service/**'
+            connection-service:
+              - 'src/services/connection-service/**'
+            discovery-service:
+              - 'src/services/discovery-service/**'
+            rating-service:
+              - 'src/services/rating-service/**'
+            report-service:
+              - 'src/services/report-service/**'
+            api-gateway:
+              - 'src/services/api-gateway/**'
+            user-service:
+              - 'src/services/user-service/**'
+            chat-service:
+              - 'src/services/chat-service/**'
+            notification-service:
+              - 'src/services/notification-service/**'
+            web:
+              - 'src/frontend/**'
+
+      # Compose the build matrix. The catalog below is the single list of images; the
+      # "build" set is what changed, the "retag" set is the complement (everything else).
+      - name: Compose build matrix
+        id: matrix
+        env:
+          CHANGED: ${{ steps.filter.outputs.changes }}
+        run: |
+          set -euo pipefail
+
+          # name = image suffix (ghcr.io/<owner>/karwan-<name>) and path-filter key.
+          # Java images use context src/services because their Dockerfiles COPY
+          # shared-java-lib/ next to <svc>/ (no shared Maven reactor exists). .NET images
+          # use the service folder; web uses src/frontend. These match docker-compose.yml.
+          # Do NOT pass --configuration cloud for web: its Dockerfile already does.
+          catalog='[
+            {"name":"admin-service","kind":"java","context":"src/services","file":"src/services/admin-service/Dockerfile"},
+            {"name":"connection-service","kind":"java","context":"src/services","file":"src/services/connection-service/Dockerfile"},
+            {"name":"discovery-service","kind":"java","context":"src/services","file":"src/services/discovery-service/Dockerfile"},
+            {"name":"rating-service","kind":"java","context":"src/services","file":"src/services/rating-service/Dockerfile"},
+            {"name":"report-service","kind":"java","context":"src/services","file":"src/services/report-service/Dockerfile"},
+            {"name":"api-gateway","kind":"dotnet","context":"src/services/api-gateway","file":"src/services/api-gateway/Dockerfile"},
+            {"name":"user-service","kind":"dotnet","context":"src/services/user-service","file":"src/services/user-service/Dockerfile"},
+            {"name":"chat-service","kind":"dotnet","context":"src/services/chat-service","file":"src/services/chat-service/Dockerfile"},
+            {"name":"notification-service","kind":"dotnet","context":"src/services/notification-service","file":"src/services/notification-service/Dockerfile"},
+            {"name":"web","kind":"web","context":"src/frontend","file":"src/frontend/Dockerfile"}
+          ]'
+          # TODO(T116): when the user-service migration image exists, add ONE more entry
+          # to the catalog above, using the Dockerfile name/location T116 settled on:
+          #   {"name":"user-service-migrate","kind":"dotnet","context":"src/services/user-service","file":"src/services/user-service/<T116 dockerfile name>"}
+          # and add a filter for it (or reuse the user-service one) in the step above.
+          # The test, images, retag and summary jobs need no other edit.
+
+          # A change to this workflow file rebuilds everything. That is also what guarantees
+          # the very first run (no :main images exist yet) builds all images.
+          everything=false
+          if jq -e 'any(. == "workflow")' <<< "$CHANGED" > /dev/null; then
+            everything=true
+          fi
+
+          # A Java image is in the build set when its own folder OR shared-java-lib changed.
+          build="$(jq -c --argjson changed "$CHANGED" --argjson everything "$everything" '
+            map(. as $e | select(
+              $everything
+              or ($changed | any(. == $e.name))
+              or ($e.kind == "java" and ($changed | any(. == "java-lib")))
+            ))' <<< "$catalog")"
+
+          # The retag set is the complement of the build set.
+          retag="$(jq -c --argjson build "$build" '
+            map(. as $e | select(($build | any(.name == $e.name)) | not)) | map(.name)' <<< "$catalog")"
+
+          {
+            echo "build=$(jq -c '{include: .}' <<< "$build")"
+            echo "has_build=$(jq 'length > 0' <<< "$build")"
+            echo "retag=$retag"
+            echo "has_retag=$(jq 'length > 0' <<< "$retag")"
+          } >> "$GITHUB_OUTPUT"
+
+  # ---------------------------------------------------------------------------------------
+  # 2. test - run only the suites that really exist, and say so loudly when they do not.
+  #
+  # Project rule: no test files or test dependencies are added by this ticket (the testing
+  # phase T081-T086 owns that). A skipped suite is a visible ::notice:: plus a summary line:
+  # never a silent pass, never a failure. The image build in job 4 is the compile check.
+  # Tooling note: Node, Java and .NET come preinstalled on ubuntu-latest. Real Java tests
+  # will need JDK 21; add a pinned setup-java step here when the first one appears.
+  # ---------------------------------------------------------------------------------------
+  test:
+    needs: changes
+    if: ${{ needs.changes.outputs.has_build == 'true' }}
+    runs-on: ubuntu-latest
+    env:
+      BUILD_JSON: ${{ needs.changes.outputs.build }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Test report header
+        run: echo "### Tests" >> "$GITHUB_STEP_SUMMARY"
+
+      # Angular: never `npm test` (that is `ng test`, Karma + a browser, watch mode).
+      # Run the test:unit script only if it exists; otherwise skip visibly.
+      - name: Angular unit tests (web)
+        run: |
+          set -euo pipefail
+          if ! jq -e 'any(.include[]; .name == "web")' <<< "$BUILD_JSON" > /dev/null; then
+            exit 0
+          fi
+          cd src/frontend
+          if ! jq -e '.scripts["test:unit"]' package.json > /dev/null; then
+            echo "::notice title=web::No test:unit script in package.json; skipping unit tests (the Docker build is the compile check)."
+            echo "- web: skipped, no test:unit script" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          npm ci
+          npm run test:unit
+          echo "- web: test:unit passed" >> "$GITHUB_STEP_SUMMARY"
+
+      # Java rule: a service has real tests when src/test holds a *.java file that is not an
+      # *ApplicationTests class (the generated contextLoads() test needs a live database and
+      # Kafka, and would fail on a bare runner).
+      - name: Java unit tests
+        run: |
+          set -euo pipefail
+          installed_lib=false
+          while read -r svc; do
+            dir="src/services/$svc"
+            real="$(find "$dir/src/test" -name '*.java' ! -name '*ApplicationTests.java' 2>/dev/null | head -n 1 || true)"
+            if [ -z "$real" ]; then
+              echo "::notice title=$svc::no unit tests yet (only *ApplicationTests found); skipping."
+              echo "- $svc: skipped, no unit tests yet" >> "$GITHUB_STEP_SUMMARY"
+              continue
+            fi
+            # shared-java-lib is not a Maven reactor module: install it into the local repo first.
+            if [ "$installed_lib" = false ]; then
+              (cd src/services/shared-java-lib && sh ./mvnw -B -ntp install -DskipTests)
+              installed_lib=true
+            fi
+            (cd "$dir" && sh ./mvnw -B -ntp test)
+            echo "- $svc: tests passed" >> "$GITHUB_STEP_SUMMARY"
+          done < <(jq -r '.include[] | select(.kind == "java") | .name' <<< "$BUILD_JSON")
+
+      # .NET rule: dotnet test only for a service that has a *Tests.csproj.
+      - name: .NET unit tests
+        run: |
+          set -euo pipefail
+          while read -r svc; do
+            proj="$(find "src/services/$svc" -name '*Tests.csproj' 2>/dev/null | head -n 1 || true)"
+            if [ -z "$proj" ]; then
+              echo "::notice title=$svc::no unit tests yet (no *Tests.csproj); skipping."
+              echo "- $svc: skipped, no unit tests yet" >> "$GITHUB_STEP_SUMMARY"
+              continue
+            fi
+            dotnet test "$proj" --nologo
+            echo "- $svc: tests passed" >> "$GITHUB_STEP_SUMMARY"
+          done < <(jq -r '.include[] | select(.kind == "dotnet") | .name' <<< "$BUILD_JSON")
+
+  # ---------------------------------------------------------------------------------------
+  # 3. retag - give every UNCHANGED service an image for this commit too (push to main only).
+  #
+  # The problem: the deploy side uses ONE tag for the whole stack (IMAGE_TAG = <sha7>), so
+  # karwan-<svc>:<sha7> must exist for EVERY service, even ones this commit did not touch.
+  # Analogy: a new edition of a book series. Volumes that did not change still get the new
+  # edition number on their cover, and the printer simply re-stamps the old copy instead
+  # of re-printing it.
+  # How: `docker buildx imagetools create` adds a tag to the manifest that :main already
+  # points at. Metadata only: seconds, no rebuild, and because it copies the whole manifest
+  # list, every platform in the image is kept.
+  #
+  # ORDERING DECISION: this job must finish BEFORE the images job runs (images lists it in
+  # needs). Reason: all-or-nothing publishing. If a retag source is missing, this job fails
+  # BEFORE any rebuilt image moves :main, so a broken run never leaves the registry
+  # half-updated (new :main for some services, no <sha7> for others). It also means every
+  # retag reads :main exactly as the previous run left it, never a value that this same
+  # run is in the middle of changing. The retag set and the build set never overlap, so
+  # the images job cannot touch a :main that is being read here.
+  #
+  # First run: this workflow file is new, so the "workflow changed" rule puts every image in
+  # the build set and the retag set is empty; this job is skipped and no :main is needed.
+  # ---------------------------------------------------------------------------------------
+  retag:
+    needs: [changes, test]
+    # needs a skipped test job to count as fine (it is skipped when nothing is built, e.g. a
+    # docs-only push; the retag then covers ALL images so that commit is still deployable).
+    if: >-
+      ${{ !cancelled()
+      && needs.changes.outputs.push == 'true'
+      && needs.changes.outputs.has_retag == 'true'
+      && (needs.test.result == 'success' || needs.test.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    # packages: write is required to add a tag in GHCR. Only this job and the images job get it.
+    permissions:
+      contents: read
+      packages: write
+    env:
+      OWNER: ${{ needs.changes.outputs.owner }}
+      SHA7: ${{ needs.changes.outputs.sha7 }}
+      RETAG_JSON: ${{ needs.changes.outputs.retag }}
+    steps:
+      # docker/setup-buildx-action v4.4.1
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      # docker/login-action v4.8.0 - GITHUB_TOKEN only, no PAT.
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Retag unchanged images to this commit
+        run: |
+          set -euo pipefail
+          registry="ghcr.io/${OWNER}"
+          missing=()
+
+          while read -r svc; do
+            src="${registry}/karwan-${svc}:main"
+            dst="${registry}/karwan-${svc}:${SHA7}"
+
+            # Guard clause: collect every missing source first, so one run reports them all.
+            if ! docker buildx imagetools inspect "$src" > /dev/null 2>&1; then
+              missing+=("$svc")
+              continue
+            fi
+
+            docker buildx imagetools create --tag "$dst" "$src"
+            echo "retagged $src -> $dst"
+          done < <(jq -r '.[]' <<< "$RETAG_JSON")
+
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::error title=Missing :main image::No readable ${registry}/karwan-<svc>:main for: ${missing[*]}. These services were not rebuilt, so there is nothing to retag. Fix: push a change to .github/workflows/ci.yml (this forces every image to be built), or check that the packages exist and are linked to this repository."
+            exit 1
+          fi
+
+  # ---------------------------------------------------------------------------------------
+  # 4. images - build every changed image; push on main only.
+  # ---------------------------------------------------------------------------------------
+  images:
+    needs: [changes, test, retag]
+    # always-style condition because retag is legitimately skipped on PRs and when nothing
+    # needs retagging; a plain `needs` would skip this job too.
+    if: >-
+      ${{ !cancelled()
+      && needs.changes.outputs.has_build == 'true'
+      && needs.test.result == 'success'
+      && (needs.retag.result == 'success' || needs.retag.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    # Pattern: LEAST PRIVILEGE. packages: write is what lets GITHUB_TOKEN push to GHCR.
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      # One failing image must not cancel its siblings' builds.
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.changes.outputs.build) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # Emulation only when PLATFORMS has a non-x86 entry. Build stages are pinned to
+      # $BUILDPLATFORM (T118), so even then only the thin runtime layer is emulated.
+      # docker/setup-qemu-action v4.4.0
+      - name: Set up QEMU
+        if: ${{ needs.changes.outputs.qemu == 'true' }}
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      # Login only when we will actually push; PR runs never need a registry credential.
+      - name: Log in to GHCR
+        if: ${{ needs.changes.outputs.push == 'true' }}
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # docker/build-push-action v7.4.0
+      # Two tags: <sha7> is the immutable, deployable serial number; main is the moving
+      # pointer the retag job reads on the next run. Never a floating newest tag.
+      # The source label is what links the package to this repository, which is what lets
+      # GITHUB_TOKEN push to it. Cache is scoped per image so images do not evict each other.
+      - name: Build and push ${{ matrix.name }}
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.file }}
+          platforms: ${{ needs.changes.outputs.platforms }}
+          push: ${{ needs.changes.outputs.push == 'true' }}
+          tags: |
+            ghcr.io/${{ needs.changes.outputs.owner }}/karwan-${{ matrix.name }}:${{ needs.changes.outputs.sha7 }}
+            ghcr.io/${{ needs.changes.outputs.owner }}/karwan-${{ matrix.name }}:main
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha,scope=${{ matrix.name }}
+          cache-to: type=gha,scope=${{ matrix.name }},mode=max
+
+  # ---------------------------------------------------------------------------------------
+  # 5. summary - the artifact T123 reads: which tag to deploy, and what is in it.
+  # ---------------------------------------------------------------------------------------
+  summary:
+    needs: [changes, test, retag, images]
+    if: ${{ !cancelled() && needs.changes.result == 'success' }}
+    runs-on: ubuntu-latest
+    env:
+      SHA7: ${{ needs.changes.outputs.sha7 }}
+      PLATFORMS: ${{ needs.changes.outputs.platforms }}
+      PUSH: ${{ needs.changes.outputs.push }}
+      OWNER: ${{ needs.changes.outputs.owner }}
+      BUILD_JSON: ${{ needs.changes.outputs.build }}
+      RETAG_JSON: ${{ needs.changes.outputs.retag }}
+      TEST_RESULT: ${{ needs.test.result }}
+      RETAG_RESULT: ${{ needs.retag.result }}
+      IMAGES_RESULT: ${{ needs.images.result }}
+    steps:
+      - name: Write job summary
+        run: |
+          set -euo pipefail
+          {
+            echo "## Image tag"
+            echo
+            echo "Deployable tag: \`${SHA7}\` (immutable; deploy this, never \`main\`)"
+            echo
+            echo "- Registry path: \`ghcr.io/${OWNER}/karwan-<service>:${SHA7}\`"
+            echo "- Platforms: \`${PLATFORMS}\`"
+            if [ "$PUSH" = "true" ]; then
+              echo "- Pushed to GHCR: yes"
+            else
+              echo "- Pushed to GHCR: no (pull request run, images built only to prove they compile)"
+            fi
+            echo "- Job results: test=${TEST_RESULT}, retag=${RETAG_RESULT}, images=${IMAGES_RESULT}"
+            echo
+            echo "### Built from source (images job: ${IMAGES_RESULT})"
+            jq -r '.include[]? | "- " + .name' <<< "$BUILD_JSON"
+            echo
+            if [ "$PUSH" = "true" ]; then
+              echo "### Retagged from :main, not rebuilt (retag job: ${RETAG_RESULT})"
+              jq -r '.[] | "- " + .' <<< "$RETAG_JSON"
+            else
+              echo "### Not rebuilt in this PR run"
+              jq -r '.[] | "- " + .' <<< "$RETAG_JSON"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

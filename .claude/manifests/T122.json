@@ -1,0 +1,19 @@
+{
+  "task_id": "T122",
+  "title": "[CODE] CI Workflow (Test, Build, Push to GHCR)",
+  "status": "completed",
+  "files_created": [
+    ".github/workflows/ci.yml"
+  ],
+  "criteria_checked": {
+    "AC1_pr_builds_only_changed_service_no_push": "PASS (static: matrix from path filters, push=false on pull_request, login/push gated on push flag); real run PENDING Tech Lead",
+    "AC2_push_main_publishes_sha7_for_changed_services": "PENDING Tech Lead (needs a real GitHub run; static: tags sha7 + main, platforms from vars.PLATFORMS)",
+    "AC3_no_platform_literal_retag_keeps_platforms": "PASS (static: only literal is the vars fallback and the QEMU comparison; imagetools create copies the whole manifest list); multi-arch behaviour PENDING Tech Lead",
+    "AC4_missing_tests_reported_not_failed_no_test_files": "PASS (static: notice + summary line per skipped suite; no test file or dependency added)",
+    "AC5_permissions_read_only_except_push_jobs_only_GITHUB_TOKEN": "PASS (top-level contents: read; packages: write only on retag and images; changes adds pull-requests: read; only secrets.GITHUB_TOKEN referenced)",
+    "AC6_packages_linked_via_source_label": "PASS (static: org.opencontainers.image.source label set); linking itself PENDING Tech Lead (needs a real push)",
+    "AC7_unchanged_services_skipped_by_path_filters": "PASS (static: dorny/paths-filter + jq matrix composition); real run PENDING Tech Lead",
+    "AC8_every_service_has_sha7_unchanged_retagged_first_run_builds_all": "PASS (static: retag job before images; workflow-file change builds all); real run PENDING Tech Lead"
+  },
+  "last_note": "ci.yml written. YAML parses (PyYAML), bash -n OK on every run block, all action SHAs re-verified with git ls-remote. actionlint and jq not available locally so jq expressions were reviewed by eye, not executed."
+}

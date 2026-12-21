@@ -69,10 +69,14 @@ public static class RateLimitPolicies
         HttpMethods.IsPost(request.Method) &&
         string.Equals(request.Path.Value, RefreshTokenPath, StringComparison.OrdinalIgnoreCase);
 
-    // What NOT to do (per ticket): this gateway has no ForwardedHeaders middleware
-    // configured (see T012's Program.cs), so trusting X-Forwarded-For here would let
-    // any client spoof its own partition key just by setting that header. Only the
-    // connection's own observed remote address is trustworthy.
+    // Open/Closed (O in SOLID): this method does not change - the input it reads does.
+    // Program.cs runs app.UseForwardedHeaders() as the very first middleware, which
+    // rewrites Connection.RemoteIpAddress to the real client address if (and only if)
+    // the sender is inside the configured trusted networks (ForwardedHeaders config
+    // section); from any other sender the header is ignored and RemoteIpAddress stays
+    // the socket's address. So the middleware, not this policy, decides which header
+    // to believe. What NOT to do: parse X-Forwarded-For here - that would bypass the
+    // trust check and let any client spoof its own partition key.
     public static string ResolveIpKey(HttpContext context) =>
         context.Connection.RemoteIpAddress?.ToString() ?? "unknown-ip";
 

@@ -279,7 +279,7 @@ tickets use the normal flow. Free-tier numbers are from memory — re-verify whe
 - [ ] T123 — [CODE] CD Workflow & Deploy Script _(Tailscale ephemeral runner, health-gated, auto-rollback)_
 - [ ] T124 — [MANUAL] First Deploy, Go Public & End-to-End Verification _(staging then production cert, phone test, rollback drill)_
 - [ ] T125 — [MANUAL + CODE] Backups, Monitoring & Cost Guardrails _(nightly dump to Object Storage, uptime monitor, budget alerts)_
-- [ ] T126 — [CODE] Gateway Real Client IP Behind Caddy _(ForwardedHeaders with a trusted-network list so IP rate limits are per visitor, not per proxy; T120 and T124 depend on it)_
+- [x] T126 — [CODE] Gateway Real Client IP Behind Caddy _(ForwardedHeaders with a trusted-network list so IP rate limits are per visitor, not per proxy; T120 and T124 depend on it)_
 
 ---
 

@@ -141,6 +141,17 @@ Membership in the `docker` group is effectively root on this host, because a con
 
 If SSH access breaks, use the OCI console connection (Compute, instance, Console connection), then fix `/etc/ssh/sshd_config.d/`. If SSH times out from home, first check that the operator's public IP still matches the port 22 security list rule.
 
+## Edge, HTTPS and real client IP (T120, T126)
+
+The concepts (TLS termination, why Caddy, trusted proxies, `172.16.0.0/12`, `X-Forwarded-For`) live in `GLOSSARY.md` (YARP / ASP.NET Core Reverse Proxy section) and README "Concepts I can explain cold". Operational notes only below.
+
+- Confirm the real Docker network range on the VM with `docker network inspect` during T119/T120; if it is not inside `172.16.0.0/12`, change the single env var `ForwardedHeaders__KnownNetworks__0` on the gateway.
+- Caddy has no rate limiting by default. Add timeouts plus `request_body { max_size }` in T120; a volumetric flood cannot be fixed from the VM (Cloudflare in front is the later upgrade).
+
+**GHCR pull credentials (decide in T121/T123).** The SSH key (CI -> VM) and a GHCR read token (PAT with
+`read:packages`; VM -> GHCR) are different credentials. Both can live in GitHub Secrets; CI SSHes in with
+the key, runs `docker login ghcr.io` on the VM with the token, then pulls. Alternative: make packages public.
+
 ## Cost guardrails
 
 - Budget alert: $1 per month, alerts at 50% and 100% (set up: yes / no)

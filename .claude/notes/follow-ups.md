@@ -1602,3 +1602,23 @@ whose implementation or ticket should pick it up.
 
 7. **T119 healthcheck for `web` must use busybox `wget` against `127.0.0.1`**, not `curl` and not `localhost` (the Dockerfile comment already says so).
    Affects: T119.
+
+## From T126 (Gateway Real Client IP Behind Caddy)
+
+1. **Production compose must keep the gateway unpublished (no `8080:8080`).** The trust default `172.16.0.0/12` is only safe because nothing outside the Docker networks can reach the gateway. Local `docker-compose.yml` does publish 8080, so a local caller can choose its own rate-limit bucket via `X-Forwarded-For` (accepted for dev).
+   Affects: T119, T120.
+
+2. **Compose must not emit empty-string values for `ForwardedHeaders__*`** (for example `ForwardedHeaders__KnownProxies__0=${VAR:-}`): an empty entry makes the gateway fail fast at startup, by design. Omit the variable instead.
+   Affects: T119.
+
+3. **Redundant `using Microsoft.AspNetCore.Builder;`** in `api-gateway/Program.cs` (line 2) and `Configuration/TrustedProxyOptions.cs` (line 2); the Web SDK implicit usings cover it. Cosmetic.
+   Affects: T126 (optional cleanup).
+
+4. **Gateway trust range is wide on purpose**: `172.16.0.0/12` trusts every container on the host's Docker networks, not only Caddy, and the `/0` guard does not reject other very wide prefixes (for example `/1`). In T119/T120, consider narrowing to the `edge` network's subnet or pinning Caddy's address via `KnownProxies`. Also verify the real subnet with `docker network inspect`.
+   Affects: T119, T120.
+
+5. **AC2 (untrusted sender) and AC3 (`X-Forwarded-Proto` -> `Request.Scheme`) cannot be exercised from localhost** (loopback is trusted by default; no endpoint echoes the scheme). Re-verify both through the real Caddy once T120 is up.
+   Affects: T120, T124.
+
+6. **.NET 10 migration:** `HttpOverrides.IPNetwork` / `ForwardedHeadersOptions.KnownNetworks` become obsolete in favour of `KnownIPNetworks`.
+   Affects: future .NET upgrade (none scheduled).

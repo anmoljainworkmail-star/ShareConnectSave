@@ -1,0 +1,20 @@
+{
+  "task_id": "T126",
+  "title": "Gateway Real Client IP Behind Caddy",
+  "status": "completed",
+  "files_created": [
+    "src/services/api-gateway/Configuration/TrustedProxyOptions.cs",
+    "src/services/api-gateway/Program.cs",
+    "src/services/api-gateway/appsettings.json",
+    "src/services/api-gateway/RateLimiting/RateLimitPolicies.cs"
+  ],
+  "criteria_checked": {
+    "AC1": "PASS (by inspection; runtime check pending Tech Lead)",
+    "AC2": "PASS (by inspection; runtime check pending Tech Lead)",
+    "AC3": "PASS (by inspection; runtime check pending Tech Lead)",
+    "AC4": "PASS (by inspection; runtime check pending Tech Lead)",
+    "AC5": "PASS",
+    "AC6": "PASS (by inspection; runtime check pending Tech Lead)"
+  },
+  "last_note": "Implemented; dotnet build succeeds with 0 errors (2 pre-existing warnings in RateLimitPartitionRegistry.cs). Classic KnownNetworks API used: .NET 9 SDK 9.0.200 has no KnownIPNetworks and no obsolete warning."
+}

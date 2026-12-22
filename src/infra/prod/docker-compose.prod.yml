@@ -1,0 +1,528 @@
+# docker-compose.prod.yml (T119) - the production topology: "what runs on the VM".
+#
+# Analogy: src/infra/docker-compose.yml is a workshop bench (every tool within reach, every port
+# open, parts built on the spot). This file is the locked factory floor: nothing is reachable from
+# outside except the front door (Caddy, T120), parts arrive pre-built and labelled with
+# the exact commit they came from, and a missing secret stops the line instead of quietly using a
+# default password.
+#
+# This file is STANDALONE (not an override of the dev file). Run it from this directory:
+#   cp .env.prod.example .env      # then fill in real values; .env is git-ignored
+#   docker compose --env-file .env -f docker-compose.prod.yml config --quiet
+#
+# --- Profiles (Open/Closed for deployment size) -----------------------------------------------
+# A Compose PROFILE is a label that decides whether a service is started. A service with no
+# `profiles:` key always starts; a service with one starts only when that profile is active.
+# Analogy: a restaurant with one full printed menu, but only some dishes cooked on a quiet night.
+#   (no profile)  web, api-gateway, user-service            the always-on slice (Caddy joins in T120)
+#   full          discovery, connection, chat, rating, notification, report, admin,
+#                 kafka, kafka-init, mongodb, redis          needs a bigger host (>= ~12 GB)
+#   jobs          user-service-migrate                       one-shot, run on demand by deploy.sh
+# COMPOSE_PROFILES is read from .env (empty on the 1 GB host, `full` on a bigger one), so a bigger
+# machine is a one-line configuration change, never an edit to this file.
+#
+# --- Pre-Azure bring-up (no database yet) ------------------------------------------------------
+# user-service cannot start without USER_DB_CONNECTION pointing at a real database. Until the Azure
+# SQL database exists, bring up only what can run, by explicit service name:
+#   docker compose --env-file .env -f docker-compose.prod.yml up -d web api-gateway
+# (Caddy, the public door, is added by T120.)
+# A plain `docker compose up -d` starts user-service too and needs a real USER_DB_CONNECTION.
+#
+# --- Memory budget: the 1 GB host assumption ---------------------------------------------------
+# Plain English: when a Linux machine runs out of memory its "OOM killer" ends a process with no
+# warning, usually the biggest one. A per-container `mem_limit` turns that random victim pick into a
+# predictable per-container decision: only the container that overspends is killed (and restarted
+# by `restart: unless-stopped`), the rest keep running.
+# Always-on defaults: caddy 48m (T120) + web 32m + api-gateway 160m + user-service 224m = 464m.
+# Add ~300-400 MB for Ubuntu and the Docker daemon and a 1 GB host has almost no headroom, so this
+# stack DEPENDS ON the 2 GB swap file created in T112. The migration job (256m) running while the
+# slice is up fits ONLY because swap exists; expect it to be slow while it swaps. Treat every default
+# as a starting value, overridable from .env, and re-tune with `docker stats`.
+#
+# --- Requirements -----------------------------------------------------------------------------
+# Docker Compose >= v2.20 (user-service's `depends_on: ... required: false` needs it; an older
+# Compose rejects the whole file). Check on the VM with `docker compose version`.
+#
+# --- Accepted risk (recorded, not silent) -----------------------------------------------------
+# MongoDB and Redis run WITHOUT authentication. They are reachable only on the private `backend`
+# network (no published ports), which is the sole control. BACKLOG: enable Mongo auth and Redis
+# requirepass with per-service credentials.
+#
+# Not in this file on purpose: the dev SQL Server containers (Azure SQL replaces them), the dev
+# Kafka web UI, any image build instructions (images are built once by CI, T122), any host-port
+# publishing (only Caddy exposes anything to the internet), any CPU architecture or host name (CI
+# picks the platform; profiles and variables pick the host).
+# No top-level `version:` key: deprecated in Compose v2.
+
+# Top-level project name: pins the prefix of container/volume/network names so the stack is the
+# same stack no matter which directory `docker compose` is invoked from.
+name: karwan
+
+# ---------------------------------------------------------------------------------------------
+# Reusable fragments (YAML anchors). Pattern: DRY in configuration - a setting repeated nine times
+# is nine places to forget when it changes. An anchor (&name) defines a fragment once; an alias
+# (*name) reuses it; `<<:` merges a fragment's keys into a map and lets the service override any of
+# them. Keys starting with `x-` are ignored by Compose, which makes them safe scratch space.
+# Merge keys only work on maps, never lists, so `environment:` below is written as a map.
+#
+# Log rotation is deliberately NOT repeated here: it is inherited from the host Docker daemon
+# config (daemon.json, T112), so there is exactly one place to change it.
+# ---------------------------------------------------------------------------------------------
+x-service-defaults: &service-defaults
+  # Self-healing: restart after a crash and after a VM reboot, unless an operator stopped it.
+  restart: unless-stopped
+  # Default placement is the private network. Services that must also be reachable from the proxy
+  # override this list (a list is replaced, not merged).
+  networks: [backend]
+
+# `full` services are only started when the full profile is active (see header).
+x-full-profile: &full-profile
+  profiles: ["full"]
+
+x-dotnet-env: &dotnet-env
+  # Production is the default in container images anyway; stated explicitly so it is visible. It
+  # selects appsettings.Production.json and, for the gateway, leaves Cors:AllowedOrigins empty
+  # (correct: the browser talks to the same origin through the proxy). No Program.cs in the .NET
+  # services branches on IsDevelopment(), so nothing else changes behaviour.
+  ASPNETCORE_ENVIRONMENT: "Production"
+  ASPNETCORE_URLS: "http://+:8080"
+
+x-java-env: &java-env
+  # Which Spring profile document of application.yml is active. `docker` for now; T116 introduces a
+  # `cloud` profile - then only the .env value changes.
+  SPRING_PROFILES_ACTIVE: "${JAVA_SPRING_PROFILE:-docker}"
+  # Size the JVM heap as a share of the CONTAINER limit, not of the host's RAM. Without this, an old
+  # JVM would size itself against the host and blow straight through mem_limit.
+  JAVA_TOOL_OPTIONS: "-XX:MaxRAMPercentage=${JAVA_MAX_RAM_PERCENTAGE:-75}"
+  # Fix of a dev inconsistency: dev defaulted report/admin to the host listener (kafka:9092 while
+  # the other services used kafka:29092). Production has ONE internal listener, so every service
+  # uses the same address from the same variable.
+  SPRING_KAFKA_BOOTSTRAP_SERVERS: "${KAFKA_BOOTSTRAP:-kafka:9092}"
+
+# Healthcheck as a dependency gate: `depends_on: condition: service_healthy` waits for these.
+x-healthcheck-dotnet: &healthcheck-dotnet
+  test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
+  interval: 30s
+  timeout: 10s
+  retries: 3
+  start_period: 40s
+
+# Java services call the LIVENESS probe, never plain /actuator/health. Plain English: plain health
+# runs a database query on every check (every 30 s), which would keep a sleeping serverless Azure
+# SQL database awake around the clock. The liveness group only asks "is the process alive?". T116
+# enables Spring's probe groups; these services only run in the `full` profile, so nothing on the
+# 1 GB host depends on the endpoint yet.
+x-healthcheck-java: &healthcheck-java
+  test: ["CMD", "curl", "-f", "http://localhost:8080/actuator/health/liveness"]
+  interval: 30s
+  timeout: 10s
+  retries: 3
+  start_period: 60s
+
+# ---------------------------------------------------------------------------------------------
+# Networks. Pattern: network segmentation (defence in depth).
+# Two networks mean a compromised `web` container cannot even resolve the name `mongodb`; only
+# `api-gateway` has a leg in both. `edge` = what the proxy (Caddy, T120) lives on and may talk to; `backend` =
+# everything else, including all datastores. Service names ARE configuration here (the gateway's
+# appsettings.json hardcodes http://user-service:8080 and friends), so the service keys below must
+# not be renamed. `backend` is not `internal: true` because user-service and notification-service
+# need outbound internet (Google, SMTP, Azure Face, FCM).
+# ---------------------------------------------------------------------------------------------
+networks:
+  edge:
+  backend:
+
+volumes:
+  # Uploaded profile photos. Without a named volume every redeploy would delete every user's photo
+  # while the database row kept pointing at the missing file (see the dev file's long note).
+  user-photos-data:
+  kafka-data:
+  mongodb-data:
+
+services:
+
+  # =============================================================================================
+  # ALWAYS-ON SLICE: web, api-gateway, user-service (Caddy joins in T120)
+  # =============================================================================================
+
+  # Angular PWA served by nginx (T117). Static files only, so it needs very little memory.
+  # `edge` only: the proxy reaches it at web:80; it has no business on the backend network.
+  web:
+    <<: *service-defaults
+    # Immutable infrastructure / build once, deploy many: the image is addressed by the commit SHA
+    # CI published (IMAGE_TAG), never built here and never a floating tag. ${VAR:?msg} is a fail-fast
+    # guard clause: with no IMAGE_TAG there is no way to know what to run, so stop loudly.
+    image: "ghcr.io/${GHCR_OWNER:?GHCR_OWNER must be set - lowercase GitHub owner, see .env.prod.example}/karwan-web:${IMAGE_TAG:?IMAGE_TAG must be set - the deployed commit sha7}"
+    networks: [edge]
+    mem_limit: "${MEM_LIMIT_WEB:-32m}"
+    healthcheck:
+      # nginx:alpine ships busybox wget and no curl. 127.0.0.1 rather than localhost: busybox wget
+      # may resolve localhost to IPv6 ::1 first, where nginx is not listening.
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  # YARP gateway (.NET 9): the single entry point; validates JWTs against user-service's JWKS
+  # endpoint (fetched lazily on first token, never at startup).
+  # On BOTH networks: `edge` so the proxy can reach it, `backend` so it can reach the services.
+  # No depends_on user-service on purpose: its /health is a shallow MapGet that probes no
+  # downstream, and waiting on user-service would make a pre-Azure `up -d web api-gateway` drag
+  # user-service (which cannot start without a database) into the run.
+  # No shared signing secret is passed: the gateway validates RS256 tokens via JWKS and never reads
+  # one (the dev override file passes a legacy shared-secret variable that is vestigial).
+  api-gateway:
+    <<: *service-defaults
+    image: "ghcr.io/${GHCR_OWNER:?GHCR_OWNER must be set}/karwan-api-gateway:${IMAGE_TAG:?IMAGE_TAG must be set}"
+    networks: [edge, backend]
+    mem_limit: "${MEM_LIMIT_GATEWAY:-160m}"
+    environment:
+      <<: *dotnet-env
+      # Make the .NET garbage collector respect the container ceiling. Plain English: the GC sizes
+      # itself from what it thinks is free memory; a hard heap limit tells it "stay under this"
+      # so it collects harder instead of growing until the kernel kills the container. DOTNET_ GC
+      # settings are read as HEXADECIMAL bytes with no 0x prefix (.NET docs, GCHeapHardLimit):
+      # 6400000 hex = 100 MiB, about 62% of the 160m limit; the rest is for non-GC memory
+      # (stacks, native, the runtime itself). Keep it at ~60-70% of the limit if you change either.
+      DOTNET_GCHeapHardLimit: "${GC_HEAP_HARD_LIMIT_GATEWAY:-6400000}"
+    healthcheck: *healthcheck-dotnet
+
+  # User Service (.NET 9): auth, profiles, OTP, identity verification. Needs a real SQL database.
+  user-service:
+    <<: *service-defaults
+    image: "ghcr.io/${GHCR_OWNER:?GHCR_OWNER must be set}/karwan-user-service:${IMAGE_TAG:?IMAGE_TAG must be set}"
+    mem_limit: "${MEM_LIMIT_USER:-224m}"
+    # A slice service must never WAIT on a service that may not be started. `required: false`
+    # (Compose >= v2.20) says "if kafka exists and is in the active profiles, start after it is
+    # healthy; if it is absent or its profile is off, ignore this line". Without it,
+    # `docker compose up` on the 1 GB host fails with "depends on undefined service".
+    depends_on:
+      kafka:
+        condition: service_healthy
+        required: false
+    environment:
+      <<: *dotnet-env
+      DOTNET_GCHeapHardLimit: "${GC_HEAP_HARD_LIMIT_USER:-9100000}"   # 145 MiB, ~65% of 224m
+      # Database per Service: the one connection string this service owns. ${VAR:?} so the stack
+      # refuses to start without it instead of booting against nothing.
+      ConnectionStrings__UserDb: "${USER_DB_CONNECTION:?USER_DB_CONNECTION must be set - connection string of the user database}"
+      GOOGLE_CLIENT_ID: "${GOOGLE_CLIENT_ID:?GOOGLE_CLIENT_ID must be set}"
+      # Why REQUIRED with no default: if this is empty, JwtIssuer.LoadOrGenerateKey silently creates
+      # a throwaway signing key at every start, so every deploy would invalidate every issued token
+      # and leave the gateway's JWKS cache holding a stale key. Fail fast instead. The value is a
+      # PEM; see .env.prod.example for the single-line encoding that works in a .env file.
+      Jwt__RsaPrivateKeyPem: "${JWT__RSAPRIVATEKEYPEM:?JWT__RSAPRIVATEKEYPEM must be set - RSA private key PEM, see .env.prod.example}"
+      # Shared secret guarding /users/internal/... endpoints. The dev file defaults this to a known
+      # string, which is exactly how a known password reaches production; here there is no default.
+      InternalServiceKey: "${INTERNAL_SERVICE_KEY:?INTERNAL_SERVICE_KEY must be set - long random string shared with notification and admin}"
+      ADMIN__USERIDS: "${ADMIN__USERIDS:-}"
+      # Program.cs requires KAFKA_BOOTSTRAP at startup (throws if the key is absent), so it is always
+      # set. In the slice no broker exists; the producer only enqueues locally (fire-and-forget),
+      # so the service starts and serves, but user.verified events go nowhere until `full` runs.
+      KAFKA_BOOTSTRAP: "${KAFKA_BOOTSTRAP:-kafka:9092}"
+      # Stub switches default to true: no real SMS, email or face check is performed, and the OTP is
+      # written to the container log instead (T124 relies on that). Set false only with real
+      # provider credentials below.
+      TWILIO_STUB: "${TWILIO_STUB:-true}"
+      TWILIO_ACCOUNT_SID: "${TWILIO_ACCOUNT_SID:-}"
+      TWILIO_AUTH_TOKEN: "${TWILIO_AUTH_TOKEN:-}"
+      TWILIO_PHONE_NUMBER: "${TWILIO_PHONE_NUMBER:-}"
+      OTP_CHANNELS: "${OTP_CHANNELS:-email}"
+      EMAIL_STUB: "${EMAIL_STUB:-true}"
+      SMTP_HOST: "${SMTP_HOST:-}"
+      SMTP_PORT: "${SMTP_PORT:-587}"
+      SMTP_USERNAME: "${SMTP_USERNAME:-}"
+      SMTP_PASSWORD: "${SMTP_PASSWORD:-}"
+      SMTP_FROM: "${SMTP_FROM:-}"
+      IDENTITY_VERIFY_STUB: "${IDENTITY_VERIFY_STUB:-true}"
+      AzureFace__Endpoint: "${AzureFace__Endpoint:-}"
+      AzureFace__Key: "${AzureFace__Key:-}"
+    volumes:
+      - user-photos-data:/app/wwwroot/uploads/photos
+    healthcheck: *healthcheck-dotnet
+
+  # =============================================================================================
+  # JOBS PROFILE: one-shot tasks, never started by a plain `docker compose up`
+  # =============================================================================================
+
+  # TODO(T116): the image below does not exist in GHCR yet. T116 adds the migration Dockerfile and
+  # the CI catalog entry (see the TODO in .github/workflows/ci.yml). Because the `jobs` profile is
+  # never started by `up`, nothing breaks in the meantime. deploy.sh (T123) will run it with:
+  #   docker compose --profile jobs run --rm user-service-migrate
+  # Risk: it runs while the always-on slice is up, which only fits in 1 GB because of the swap file.
+  user-service-migrate:
+    profiles: ["jobs"]
+    image: "ghcr.io/${GHCR_OWNER:?GHCR_OWNER must be set}/karwan-user-service-migrate:${IMAGE_TAG:?IMAGE_TAG must be set}"
+    # A job that finished must stay finished: restarting it would re-run the migration in a loop.
+    restart: "no"
+    networks: [backend]
+    mem_limit: "${MEM_LIMIT_USER_MIGRATE:-256m}"
+    environment:
+      DOTNET_GCHeapHardLimit: "${GC_HEAP_HARD_LIMIT_USER_MIGRATE:-A000000}"   # 160 MiB, ~62% of 256m
+      ConnectionStrings__UserDb: "${USER_DB_CONNECTION:?USER_DB_CONNECTION must be set}"
+
+  # =============================================================================================
+  # FULL PROFILE: the rest of the platform. Needs a host with >= ~12 GB.
+  # Sizing below is a starting point for that future host; re-tune with `docker stats`.
+  # =============================================================================================
+
+  # ---- Infrastructure -------------------------------------------------------------------------
+
+  # Kafka in KRaft mode ("Kafka manages its own cluster metadata instead of asking a second system,
+  # ZooKeeper, to be the notary"). Single node: one process that is both broker and controller.
+  # Image: apache/kafka, pinned to an exact version (never a floating tag). Replaces the Bitnami Kafka
+  # image, whose public images moved to a legacy repository. It is published for more than one CPU
+  # architecture, so this file never has to name one.
+  kafka:
+    <<: [*service-defaults, *full-profile]
+    image: "apache/kafka:3.9.1"
+    mem_limit: "${MEM_LIMIT_KAFKA:-1g}"
+    environment:
+      # The apache/kafka image turns every KAFKA_* variable into a broker setting (KAFKA_NODE_ID ->
+      # node.id), the same settings the Bitnami image took as KAFKA_CFG_*.
+      KAFKA_NODE_ID: "0"
+      KAFKA_PROCESS_ROLES: "broker,controller"
+      # Why ONE client listener: Kafka's client protocol is two-step. A client connects to the
+      # bootstrap address, fetches metadata, then RECONNECTS to whatever address the broker
+      # advertises. The dev broker needed two client listeners because the host machine (localhost)
+      # and containers (kafka) needed different advertised addresses. Production has no host
+      # access at all, so a single listener advertised as kafka:9092 serves every client and the
+      # ambiguity (a client being redirected to an address that means "itself") cannot happen.
+      # CONTROLLER (9093) carries KRaft quorum traffic, which Kafka insists on keeping separate.
+      KAFKA_LISTENERS: "INTERNAL://:9092,CONTROLLER://:9093"
+      KAFKA_ADVERTISED_LISTENERS: "INTERNAL://kafka:9092"
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: "INTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT"
+      KAFKA_INTER_BROKER_LISTENER_NAME: "INTERNAL"
+      KAFKA_CONTROLLER_LISTENER_NAMES: "CONTROLLER"
+      # "Node 0 is reachable at kafka:9093": how a single node is its own quorum. A real cluster
+      # lists 3-5 voters here.
+      KAFKA_CONTROLLER_QUORUM_VOTERS: "0@kafka:9093"
+      # Internal bookkeeping topics default to replication factor 3, which a single broker can never
+      # satisfy: consumer groups and transactions would hang forever. They must be 1 on one node.
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: "1"
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: "0"
+      KAFKA_LOG_DIRS: "/var/lib/kafka/data"
+      # The JVM default heap (1 GB) would exceed a smaller mem_limit. Cap it well under the limit,
+      # leaving room for page cache and metaspace.
+      KAFKA_HEAP_OPTS: "${KAFKA_BROKER_HEAP:--Xms512m -Xmx512m}"
+    volumes:
+      # Volume ownership: this image runs as a non-root user (uid 1000). A NAMED volume is
+      # initialised from the image's own data directory, so the ownership is right. If you ever
+      # switch to a bind mount, chown that host directory to 1000:1000 first or Kafka cannot write.
+      - kafka-data:/var/lib/kafka/data
+    healthcheck:
+      # Kafka scripts are not on PATH in this image, so use the full path. The inline heap override
+      # matters: a healthcheck inherits the container env, and without it this short-lived JVM would
+      # reserve a second 512m heap every 30 s inside the same mem_limit.
+      test: ["CMD-SHELL", "KAFKA_HEAP_OPTS='-Xms64m -Xmx128m' /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --list"]
+      interval: 30s
+      timeout: 20s
+      retries: 5
+      start_period: 60s
+
+  # One-shot JOB (not a service): creates the topics, then exits. It is idempotent, so re-running it
+  # on every deploy is safe. restart: "no" so Compose does not loop a job that already succeeded.
+  kafka-init:
+    profiles: ["full"]
+    image: "apache/kafka:3.9.1"
+    restart: "no"
+    networks: [backend]
+    mem_limit: "${MEM_LIMIT_KAFKA_INIT:-256m}"
+    depends_on:
+      kafka:
+        condition: service_healthy
+    environment:
+      KAFKA_BOOTSTRAP: "${KAFKA_BOOTSTRAP:-kafka:9092}"
+      KAFKA_HEAP_OPTS: "-Xms64m -Xmx128m"
+    volumes:
+      - ./kafka-init.sh:/kafka-init.sh:ro
+    entrypoint: ["/bin/bash", "/kafka-init.sh"]
+
+  # MongoDB: chat (ephemeral, TTL-indexed) and report/admin data. UNAUTHENTICATED on the private
+  # backend network: accepted risk, see the header (backlog: enable auth).
+  mongodb:
+    <<: [*service-defaults, *full-profile]
+    image: "mongo:7.0"
+    mem_limit: "${MEM_LIMIT_MONGODB:-768m}"
+    # Cap WiredTiger's cache. Left alone, mongod sizes it from the host's RAM (about half), not from
+    # the container limit, and would grow into the mem_limit and get killed.
+    command: ["mongod", "--wiredTigerCacheSizeGB", "${MONGO_WT_CACHE_GB:-0.25}"]
+    environment:
+      # Read by the init scripts via mongosh's process.env at the FIRST boot only (empty data
+      # directory). chat-service reads the same variable, so exactly one value is in play.
+      MONGO_TTL_SECONDS: "${MONGO_TTL_SECONDS:-7200}"
+    volumes:
+      - mongodb-data:/data/db
+      # Init scripts run once, in filename order, only when /data/db is empty, so they must be
+      # present on the very first boot.
+      - ./mongo-init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD", "mongosh", "--eval", "db.adminCommand('ping')"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
+  # Redis: discovery cache (DB 0), SignalR backplane (DB 1), notification idempotency + presence
+  # (DB 2). No persistence (everything in it is derived data). UNAUTHENTICATED on the backend
+  # network: accepted risk, see the header. maxmemory is 256mb in redis.conf, so mem_limit must be
+  # larger than that to leave room for Redis's own overhead.
+  redis:
+    <<: [*service-defaults, *full-profile]
+    image: "redis:7.4-alpine"
+    mem_limit: "${MEM_LIMIT_REDIS:-320m}"
+    # Mounting the file alone does nothing: the image starts redis-server with no arguments unless
+    # told to load it.
+    command: ["redis-server", "/usr/local/etc/redis/redis.conf"]
+    volumes:
+      - ./redis.conf:/usr/local/etc/redis/redis.conf:ro
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  # ---- Java services (Spring Boot) --------------------------------------------------------------
+  # The dev override connected these to SQL Server as `sa` with SA_PASSWORD. That is not valid for
+  # Azure SQL (and `sa` must never be a service identity), so each service gets its own username and
+  # password variables (least privilege: a leaked credential opens one database, not all of them).
+  # Setting SPRING_DATASOURCE_USERNAME/PASSWORD directly works under any active Spring profile.
+
+  discovery-service:
+    <<: [*service-defaults, *full-profile]
+    image: "ghcr.io/${GHCR_OWNER:?GHCR_OWNER must be set}/karwan-discovery-service:${IMAGE_TAG:?IMAGE_TAG must be set}"
+    mem_limit: "${MEM_LIMIT_DISCOVERY:-640m}"
+    depends_on:
+      redis:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    environment:
+      <<: *java-env
+      SPRING_DATASOURCE_URL: "${DISCOVERY_DB_URL:?DISCOVERY_DB_URL must be set}"
+      SPRING_DATASOURCE_USERNAME: "${DISCOVERY_DB_USERNAME:?DISCOVERY_DB_USERNAME must be set}"
+      SPRING_DATASOURCE_PASSWORD: "${DISCOVERY_DB_PASSWORD:?DISCOVERY_DB_PASSWORD must be set}"
+      SPRING_DATA_REDIS_HOST: "${REDIS_HOST:-redis}"
+      # Required at startup (resolved from the shared section of application.yml in every profile).
+      BLE_TOKEN_HMAC_SECRET: "${BLE_TOKEN_HMAC_SECRET:?BLE_TOKEN_HMAC_SECRET must be set - long random string}"
+      DISCOVERY_SESSION_LOCATION_TTL_SECONDS: "${DISCOVERY_SESSION_LOCATION_TTL_SECONDS:-30}"
+    healthcheck: *healthcheck-java
+
+  connection-service:
+    <<: [*service-defaults, *full-profile]
+    image: "ghcr.io/${GHCR_OWNER:?GHCR_OWNER must be set}/karwan-connection-service:${IMAGE_TAG:?IMAGE_TAG must be set}"
+    mem_limit: "${MEM_LIMIT_CONNECTION:-640m}"
+    depends_on:
+      kafka:
+        condition: service_healthy
+    environment:
+      <<: *java-env
+      SPRING_DATASOURCE_URL: "${CONNECTION_DB_URL:?CONNECTION_DB_URL must be set}"
+      SPRING_DATASOURCE_USERNAME: "${CONNECTION_DB_USERNAME:?CONNECTION_DB_USERNAME must be set}"
+      SPRING_DATASOURCE_PASSWORD: "${CONNECTION_DB_PASSWORD:?CONNECTION_DB_PASSWORD must be set}"
+    healthcheck: *healthcheck-java
+
+  rating-service:
+    <<: [*service-defaults, *full-profile]
+    image: "ghcr.io/${GHCR_OWNER:?GHCR_OWNER must be set}/karwan-rating-service:${IMAGE_TAG:?IMAGE_TAG must be set}"
+    mem_limit: "${MEM_LIMIT_RATING:-640m}"
+    depends_on:
+      kafka:
+        condition: service_healthy
+    environment:
+      <<: *java-env
+      SPRING_DATASOURCE_URL: "${RATING_DB_URL:?RATING_DB_URL must be set}"
+      SPRING_DATASOURCE_USERNAME: "${RATING_DB_USERNAME:?RATING_DB_USERNAME must be set}"
+      SPRING_DATASOURCE_PASSWORD: "${RATING_DB_PASSWORD:?RATING_DB_PASSWORD must be set}"
+    healthcheck: *healthcheck-java
+
+  report-service:
+    <<: [*service-defaults, *full-profile]
+    image: "ghcr.io/${GHCR_OWNER:?GHCR_OWNER must be set}/karwan-report-service:${IMAGE_TAG:?IMAGE_TAG must be set}"
+    mem_limit: "${MEM_LIMIT_REPORT:-512m}"
+    depends_on:
+      mongodb:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    environment:
+      <<: *java-env
+      SPRING_DATA_MONGODB_URI: "${REPORT_MONGODB_URI:-mongodb://mongodb:27017/ReportServiceDb}"
+    healthcheck: *healthcheck-java
+
+  admin-service:
+    <<: [*service-defaults, *full-profile]
+    image: "ghcr.io/${GHCR_OWNER:?GHCR_OWNER must be set}/karwan-admin-service:${IMAGE_TAG:?IMAGE_TAG must be set}"
+    mem_limit: "${MEM_LIMIT_ADMIN:-512m}"
+    depends_on:
+      mongodb:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    environment:
+      <<: *java-env
+      SPRING_DATA_MONGODB_URI: "${ADMIN_MONGODB_URI:-mongodb://mongodb:27017/AdminServiceDb}"
+      # Admin reads other services over HTTP, never their databases (Database per Service). The
+      # service names are part of the topology; these variables exist so a URL can be redirected
+      # without editing this file.
+      USER_SERVICE_BASE_URL: "${USER_SERVICE_BASE_URL:-http://user-service:8080}"
+      RATING_SERVICE_BASE_URL: "${RATING_SERVICE_BASE_URL:-http://rating-service:8080}"
+      REPORT_SERVICE_BASE_URL: "${REPORT_SERVICE_BASE_URL:-http://report-service:8080}"
+      INTERNAL_SERVICE_KEY: "${INTERNAL_SERVICE_KEY:?INTERNAL_SERVICE_KEY must be set}"
+    healthcheck: *healthcheck-java
+
+  # ---- .NET services ---------------------------------------------------------------------------
+
+  chat-service:
+    <<: [*service-defaults, *full-profile]
+    image: "ghcr.io/${GHCR_OWNER:?GHCR_OWNER must be set}/karwan-chat-service:${IMAGE_TAG:?IMAGE_TAG must be set}"
+    mem_limit: "${MEM_LIMIT_CHAT:-384m}"
+    depends_on:
+      mongodb:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    environment:
+      <<: *dotnet-env
+      DOTNET_GCHeapHardLimit: "${GC_HEAP_HARD_LIMIT_CHAT:-F000000}"   # 240 MiB, ~62% of 384m
+      ConnectionStrings__ChatDb: "${CHAT_DB_CONNECTION:-mongodb://mongodb:27017/ChatServiceDb}"
+      SIGNALR_REDIS_CONNECTION: "${REDIS_CONNECTION:-redis:6379}"
+      KAFKA_BOOTSTRAP: "${KAFKA_BOOTSTRAP:-kafka:9092}"
+      # Same variable the mongodb container reads for its init-time TTL index, so the two agree.
+      MONGO_TTL_SECONDS: "${MONGO_TTL_SECONDS:-7200}"
+      CHAT_MET_GRACE_PERIOD_SECONDS: "${CHAT_MET_GRACE_PERIOD_SECONDS:-300}"
+      CHAT_AUTO_CLOSE_POLL_INTERVAL_SECONDS: "${CHAT_AUTO_CLOSE_POLL_INTERVAL_SECONDS:-300}"
+      CHAT_AUTO_CLOSE_THRESHOLD_HOURS: "${CHAT_AUTO_CLOSE_THRESHOLD_HOURS:-2}"
+      CHAT_OUTBOX_RELAY_POLL_INTERVAL_MS: "${CHAT_OUTBOX_RELAY_POLL_INTERVAL_MS:-500}"
+    healthcheck: *healthcheck-dotnet
+
+  notification-service:
+    <<: [*service-defaults, *full-profile]
+    image: "ghcr.io/${GHCR_OWNER:?GHCR_OWNER must be set}/karwan-notification-service:${IMAGE_TAG:?IMAGE_TAG must be set}"
+    mem_limit: "${MEM_LIMIT_NOTIFICATION:-384m}"
+    depends_on:
+      redis:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    environment:
+      <<: *dotnet-env
+      DOTNET_GCHeapHardLimit: "${GC_HEAP_HARD_LIMIT_NOTIFICATION:-F000000}"   # 240 MiB, ~62% of 384m
+      KAFKA_BOOTSTRAP: "${KAFKA_BOOTSTRAP:-kafka:9092}"
+      FCM_PROJECT_ID: "${FCM_PROJECT_ID:?FCM_PROJECT_ID must be set}"
+      # Path INSIDE the container; the volume below mounts the host file at exactly this path.
+      FCM_CREDENTIALS_JSON: "${FCM_CREDENTIALS_JSON:-/run/secrets/fcm-service-account.json}"
+      USER_SERVICE_BASE_URL: "${USER_SERVICE_BASE_URL:-http://user-service:8080}"
+      SIGNALR_REDIS_CONNECTION: "${REDIS_CONNECTION:-redis:6379}"
+      InternalServiceKey: "${INTERNAL_SERVICE_KEY:?INTERNAL_SERVICE_KEY must be set}"
+    volumes:
+      # Secrets are mounted from the host as a file, never baked into an image or an env var. The
+      # file lives under ./secrets/ (src/infra/prod/secrets/, git-ignored; see its README).
+      - "./secrets/fcm-service-account.json:${FCM_CREDENTIALS_JSON:-/run/secrets/fcm-service-account.json}:ro"
+    healthcheck: *healthcheck-dotnet

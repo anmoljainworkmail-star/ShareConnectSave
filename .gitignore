@@ -135,3 +135,8 @@ appsettings.*.json
 # per-developer local state, never committed, same reasoning as .env above.
 src/infra/secrets/
 !appsettings.Development.json
+
+# T119: production host-side secrets (the FCM service-account JSON is placed here on the VM, never
+# committed). Ignore everything in the folder except the README that explains what belongs there.
+src/infra/prod/secrets/*
+!src/infra/prod/secrets/README.md

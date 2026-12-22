@@ -1,0 +1,31 @@
+{
+  "task_id": "T119",
+  "title": "Production Compose Stack",
+  "status": "completed",
+  "files_created": [
+    "src/infra/prod/docker-compose.prod.yml",
+    "src/infra/prod/.env.prod.example",
+    "src/infra/prod/kafka-init.sh",
+    "src/infra/prod/redis.conf",
+    "src/infra/prod/mongo-init/01-init-chat.js",
+    "src/infra/prod/mongo-init/02-init-report.js",
+    "src/infra/prod/secrets/README.md",
+    ".gitignore"
+  ],
+  "criteria_checked": {
+    "AC1": "PASS (by inspection; Tech Lead runs docker compose config)",
+    "AC2": "PASS (PyYAML parse: no-profile = web, api-gateway, user-service; full = 11 services; jobs = user-service-migrate; Tech Lead confirms with docker compose config --services)",
+    "AC3": "PASS (by inspection; Tech Lead runs docker compose config)",
+    "AC4": "PASS (web 32m + gateway 160m + user 224m = 416m + caddy slot 48m = 464m; comment records 1 GB host and swap dependency)",
+    "AC5": "PASS (no ports key, verified by parse and grep)",
+    "AC6": "PASS (no build key, no sqlserver/kafka-ui, no latest/dev tag; verified by parse and grep)",
+    "AC7": "PASS (apache/kafka:3.9.1, full profile, kafka-init in full; Tech Lead verifies tag multi-arch on Docker Hub)",
+    "AC8": "PASS (script cross-check: every variable the file reads appears in .env.prod.example)",
+    "AC9": "PASS (by inspection; Tech Lead runs docker compose config)",
+    "AC10": "PASS (grep: JWT__RSAPRIVATEKEYPEM uses :?; the legacy shared-secret variable name is not in the compose file)",
+    "AC11": "PASS (all mounts are ./kafka-init.sh, ./redis.conf, ./mongo-init, ./secrets/... under src/infra/prod/)",
+    "AC12": "PASS (kafka, kafka-init, mongodb, redis only on backend; verified by parse)",
+    "AC13": "PASS (all 5 Java services use x-healthcheck-java -> /actuator/health/liveness)"
+  },
+  "last_note": "Implementation complete; awaiting Tech Lead docker compose config run and Docker Hub tag verification."
+}

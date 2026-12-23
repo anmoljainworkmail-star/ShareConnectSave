@@ -11,7 +11,7 @@ No secrets in this file. Public IPs, OCIDs and region names are identifiers, not
 | Compartment | karwan |
 | VCN / public subnet | karwan-vcn / (subnet name) |
 | Instance name (current host) | Karwan-micro (`karwan-vm` is reserved for a future ARM VM) |
-| Public name | karwan.duckdns.org -> 129.225.94.34 (DuckDNS, T113; tested 2026-12-07) |
+| Public name | kaarwan.duckdns.org -> 129.225.94.34 (DuckDNS, T113; tested 2026-12-07; note two a's: `karwan` was not the registered name) |
 | Instance OCID (current host, Karwan-micro) | ocid1.instance.oc1.ap-hyderabad-1.anuhsljrm5pl2yactxe33mnkhpgl7zhjoz7ydsqtdfarsasa6viwlkc7iiaq |
 | Reserved public IP | 129.225.94.34 (reserved as `Karwan-ip`, state ASSIGNED to the VM's private IP) |
 | VM login user (initial) | ubuntu |
@@ -153,6 +153,53 @@ The concepts (TLS termination, why Caddy, trusted proxies, `172.16.0.0/12`, `X-F
 **GHCR pull credentials (decide in T121/T123).** The SSH key (CI -> VM) and a GHCR read token (PAT with
 `read:packages`; VM -> GHCR) are different credentials. Both can live in GitHub Secrets; CI SSHes in with
 the key, runs `docker login ghcr.io` on the VM with the token, then pulls. Alternative: make packages public.
+
+## Azure SQL (T115, created 2026-12-23)
+
+Why: SQL Server needs about 2 GB or more of RAM and has no ARM64 image, so the four SQL-backed services rent their databases from Azure instead of running them on the 1 GB VM.
+
+| Key | Value |
+|---|---|
+| Subscription type | Free Trial (has a spending limit; nothing is charged unless the subscription is upgraded) |
+| Resource group | `karwan-rg` (delete it to remove everything below) |
+| Logical server | `karwan-sql.database.windows.net`, region Central India |
+| Authentication | SQL authentication; admin login and password only in the password manager and, later, the `PROD_ENV_FILE` secret (T121) |
+| Databases (free offer, General Purpose serverless) | `UserServiceDb`, `DiscoveryServiceDb`, `ConnectionServiceDb`, `RatingServiceDb` |
+| Free-limit behaviour | auto-pause until next month (overage billing disabled; never bills silently) |
+| Backup redundancy | locally redundant |
+| Firewall | one rule, `oci-karwan-vm` = 129.225.94.34 (the reserved OCI IP). "Allow Azure services" is OFF. Public endpoint on. No other rules |
+| Defender for SQL | not enabled (paid after a trial) |
+| Budget alert | created in Cost Management (alerts only; it does not stop spending) |
+| Reachability | `nc -vz karwan-sql.database.windows.net 1433` succeeded from the VM on 2026-12-23. A real login is first exercised when user-service starts (T124) |
+
+### Verified free-offer limits (checked 2026-12-23)
+
+Source: Microsoft Learn, "Try Azure SQL Database for Free" and "Azure SQL Database free tier". Re-check before relying on them; Microsoft changes these.
+
+- Per database each month: 100,000 vCore-seconds of serverless compute, 32 GB data, 32 GB backup storage. The allowance renews at the start of each calendar month.
+- Up to 10 free General Purpose databases per subscription (we use 4).
+- Portal compute range shown for these databases: minimum 0.5 vCore, maximum 2 vCores.
+- Auto-pause: Microsoft documents a pause after about 15 minutes of inactivity. The portal did NOT expose an editable auto-pause delay for these free databases (nothing to shorten beyond the documented value). Open connections prevent pausing and keep spending the allowance.
+- Budget arithmetic: at the 0.5 vCore minimum, 100,000 vCore-seconds is about 200,000 seconds, roughly 55 awake hours per database per month, and less when the database is busy (usage is billed at the vCores actually used, never below the minimum). Anything that touches the database on a timer (health checks, polling, schedulers) burns this allowance; T116 must keep the idle path off SQL.
+- At the limit the database pauses until the first of next month (our chosen behaviour). Microsoft states the setting cannot be switched back after choosing "continue for additional charges", so never choose that option.
+
+### Cold start
+
+The first connection to a paused free database takes roughly 30 to 60 seconds while it resumes, and the first attempts can time out. Clients need a connection timeout of at least 60 seconds and retry on transient errors (T116).
+
+### Connection-string templates (placeholders only, no passwords here)
+
+- .NET (user-service, `ConnectionStrings__UserDb` via `USER_DB_CONNECTION`):
+  `Server=tcp:karwan-sql.database.windows.net,1433;Initial Catalog=UserServiceDb;User ID=<login>;Password=<from secret>;Encrypt=True;TrustServerCertificate=False;Connection Timeout=60;`
+- JDBC (Java services; `SPRING_DATASOURCE_URL` plus separate `SPRING_DATASOURCE_USERNAME` and `SPRING_DATASOURCE_PASSWORD`):
+  `jdbc:sqlserver://karwan-sql.database.windows.net:1433;databaseName=DiscoveryServiceDb;encrypt=true;trustServerCertificate=false;loginTimeout=60;`
+- Local development uses `trustServerCertificate=true` against a container with a self-signed certificate. Production must verify the server certificate (`TrustServerCertificate=False`).
+
+### Operating notes
+
+- Firewall rule names an address, not a machine: moving the reserved IP to a bigger host needs no Azure change. If SSH or the DB login suddenly fails from the VM, check that the rule still holds 129.225.94.34.
+- A laptop IP must never be left in the firewall rules.
+- The four databases are empty until the migration job runs (T116).
 
 ## Cost guardrails
 

@@ -268,7 +268,7 @@ tickets use the normal flow. Free-tier numbers are from memory — re-verify whe
 - [x] T112 — [MANUAL] VM Bootstrap _(Docker, deploy user, host iptables 80/443, log rotation, swap; completed and verified after reboot 2026-12-07)_
 - [x] T113 — [MANUAL] DuckDNS Name _(karwan.duckdns.org to the reserved IP, throwaway-page reachability test; done 2026-12-07)_
 - [ ] T114 — [MANUAL] Tailscale Private Admin Path _(tags, ACL, Tailscale SSH, OAuth client, close public port 22)_
-- [ ] T115 — [MANUAL] Azure SQL Free Databases _(4 free-offer DBs, firewall to the OCI IP, auto-pause)_
+- [x] T115 — [MANUAL] Azure SQL Free Databases _(4 free-offer DBs, firewall to the OCI IP, auto-pause; done 2026-12-23)_
 - [ ] T116 — [CODE] Cloud Database Resilience & Migration Job _(EF retry, Hikari timeouts, idle-aware outbox/expiry/health so Azure SQL can pause, user-service migration bundle)_
 - [x] T117 — [CODE] Frontend Container (nginx) & Cloud Build Configuration _(`cloud` config with relative `/api`)_
 - [x] T118 — [CODE] Multi-Arch-Ready Dockerfiles _(`--platform=$BUILDPLATFORM` build stages, amd64 default, arm64 still buildable)_

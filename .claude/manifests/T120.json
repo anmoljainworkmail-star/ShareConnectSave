@@ -1,0 +1,21 @@
+{
+  "task_id": "T120",
+  "title": "Caddy Edge Proxy & Automatic TLS",
+  "status": "completed",
+  "files_created": [
+    "src/infra/prod/Caddyfile",
+    "src/infra/prod/docker-compose.prod.yml",
+    "src/infra/prod/.env.prod.example",
+    "docs/deploy/RUNBOOK.md",
+    "GLOSSARY.md"
+  ],
+  "criteria_checked": {
+    "AC1 caddy validate passes with sample env values": "PASS (by inspection; Tech Lead runs docker)",
+    "AC2 80 and 443 published by caddy only": "PASS (PyYAML parse: only service with ports is caddy, [80:80, 443:443])",
+    "AC3 /api/health proxied to gateway /health, / to web, /api prefix stripped": "PASS (by inspection; handle_path /api/* -> api-gateway:8080, handle -> web:80; gateway MapGet /health)",
+    "AC4 staging/production CA switch is a single env var with production default": "PASS (ACME_CA; default production URL in compose and in Caddyfile)",
+    "AC5 caddy_data is a named volume": "PASS (declared top-level, mounted caddy_data:/data)",
+    "AC6 hostname only from SITE_ADDRESS; no hostname/IP in repo files touched": "PASS (grep for duckdns / hostnames in Caddyfile and compose: none)"
+  },
+  "last_note": "Implementation complete. Tag caddy:2.11.4 must be verified by Tech Lead with docker manifest inspect. Docker commands (caddy validate, compose config) not run per project rule."
+}

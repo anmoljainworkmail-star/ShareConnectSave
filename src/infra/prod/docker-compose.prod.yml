@@ -14,7 +14,7 @@
 # A Compose PROFILE is a label that decides whether a service is started. A service with no
 # `profiles:` key always starts; a service with one starts only when that profile is active.
 # Analogy: a restaurant with one full printed menu, but only some dishes cooked on a quiet night.
-#   (no profile)  web, api-gateway, user-service            the always-on slice (Caddy joins in T120)
+#   (no profile)  web, api-gateway, user-service            the always-on slice (+ caddy, T120)
 #   full          discovery, connection, chat, rating, notification, report, admin,
 #                 kafka, kafka-init, mongodb, redis          needs a bigger host (>= ~12 GB)
 #   jobs          user-service-migrate                       one-shot, run on demand by deploy.sh
@@ -24,8 +24,8 @@
 # --- Pre-Azure bring-up (no database yet) ------------------------------------------------------
 # user-service cannot start without USER_DB_CONNECTION pointing at a real database. Until the Azure
 # SQL database exists, bring up only what can run, by explicit service name:
-#   docker compose --env-file .env -f docker-compose.prod.yml up -d web api-gateway
-# (Caddy, the public door, is added by T120.)
+#   docker compose --env-file .env -f docker-compose.prod.yml up -d web api-gateway caddy
+# (caddy only waits for web and api-gateway, never for user-service, so this set is complete.)
 # A plain `docker compose up -d` starts user-service too and needs a real USER_DB_CONNECTION.
 #
 # --- Memory budget: the 1 GB host assumption ---------------------------------------------------
@@ -138,12 +138,71 @@ volumes:
   user-photos-data:
   kafka-data:
   mongodb-data:
+  # Caddy's certificate store (T120). Analogy: the passport office keeps a copy of your passport; if
+  # this volume were lost on every redeploy, Caddy would have to apply for a brand-new certificate
+  # each time and Let's Encrypt would soon refuse with a rate limit (a week-long lockout). A NAMED
+  # volume survives `docker compose down` and image upgrades; a container's own filesystem does not.
+  caddy_data:
+  # Caddy's autosaved config (T120). Small and rebuildable; kept so a restart resumes from the last
+  # good configuration.
+  caddy_config:
 
 services:
 
   # =============================================================================================
-  # ALWAYS-ON SLICE: web, api-gateway, user-service (Caddy joins in T120)
+  # ALWAYS-ON SLICE: caddy, web, api-gateway, user-service
   # =============================================================================================
+
+  # Caddy (T120): the single public door. The ONLY service in this file with a `ports:` key, so it
+  # is the only thing the internet can reach; every other service is invisible from outside.
+  # Pattern: reverse proxy / TLS termination at the edge. Analogy: the building's receptionist, who
+  # also holds the ID card (certificate) that proves the building is who it claims to be. Routing,
+  # the certificate dance with Let's Encrypt and the /api prefix rule are explained in ./Caddyfile.
+  #
+  # Image: pinned minor+patch, never `latest`, so a redeploy cannot silently change the proxy.
+  # The official caddy image is published for several CPU architectures (amd64 now, arm64 later), so
+  # no platform is named here. The Tech Lead verifies the tag exists with `docker manifest inspect`.
+  caddy:
+    <<: *service-defaults
+    image: "caddy:2.11.4"
+    # `edge` ONLY (override replaces the anchor's [backend]): Caddy dials web:80 and api-gateway:8080,
+    # both of which have a leg on `edge`. Least privilege: a compromised proxy still cannot resolve
+    # `mongodb` or `user-service`.
+    networks: [edge]
+    mem_limit: "${MEM_LIMIT_CADDY:-48m}"
+    ports:
+      # 80 is needed for the HTTP-01 certificate challenge and the automatic redirect to HTTPS; 443
+      # serves the site. TCP only: UDP 443 (HTTP/3) is not open on the VM, see the Caddyfile.
+      - "80:80"
+      - "443:443"
+    # Startup ordering, not runtime coupling: depends_on is consulted only by `docker compose up`.
+    # Waiting for healthy upstreams means the first visitor never meets a 502 while the gateway is
+    # still booting. It deliberately does NOT name user-service: before the Azure database exists
+    # that service cannot start, and the pre-Azure bring-up is `up -d web api-gateway caddy`.
+    # Trade-off accepted: if one of these two is unhealthy, `up` stops with an error instead of
+    # starting a proxy that can only answer 502. A later crash of either never restarts Caddy.
+    depends_on:
+      web:
+        condition: service_healthy
+      api-gateway:
+        condition: service_healthy
+    environment:
+      # Read by the Caddyfile through {$NAME} placeholders (the Caddy container's environment, not
+      # the host's). Twelve-factor config: hostname, contact e-mail and CA all live in .env.
+      # ${VAR:?msg} = guard clause: no hostname or e-mail means no certificate, so stop loudly.
+      SITE_ADDRESS: "${SITE_ADDRESS:?SITE_ADDRESS must be set - the public hostname Caddy serves, see .env.prod.example}"
+      ACME_EMAIL: "${ACME_EMAIL:?ACME_EMAIL must be set - contact address for Let's Encrypt, see .env.prod.example}"
+      # The staging/production switch is this ONE variable. The default below is production Let's
+      # Encrypt, so forgetting to set it can never leave the site on untrusted staging certificates.
+      ACME_CA: "${ACME_CA:-https://acme-v02.api.letsencrypt.org/directory}"
+      # Largest request body Caddy accepts. Default sized from the biggest legitimate upload, the
+      # 5 MB profile photo (user-service ProfilePhotoOptions.MaxSizeBytes) plus multipart overhead.
+      MAX_REQUEST_BODY: "${MAX_REQUEST_BODY:-6MB}"
+    volumes:
+      - caddy_data:/data
+      - caddy_config:/config
+      # Read-only: the proxy must never be able to rewrite its own rules.
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
 
   # Angular PWA served by nginx (T117). Static files only, so it needs very little memory.
   # `edge` only: the proxy reaches it at web:80; it has no business on the backend network.

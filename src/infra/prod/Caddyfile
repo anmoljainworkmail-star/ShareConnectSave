@@ -1,0 +1,127 @@
+# Caddyfile (T120) - the single public door of the stack.
+#
+# Analogy: a building with nine offices and one front door. Caddy is the receptionist at that door:
+# it shows the visitor a valid ID badge (the HTTPS certificate, obtained and renewed by itself),
+# reads what the visitor asked for, and points them to the right office. Offices (web, api-gateway)
+# have no street door of their own; they exist only on private Docker networks.
+#
+# Every deployment-specific value below is a {$NAME} placeholder, read from the Caddy CONTAINER's
+# environment (docker-compose.prod.yml passes them through from .env). Nothing about a particular
+# host name or e-mail lives in this file.
+#
+# {$NAME:default} reads the environment variable NAME and falls back to `default` when it is unset
+# or empty. Why that matters: configuration differs per environment (staging vs production, small vs
+# large host) while this file stays identical (twelve-factor config), and a safe default means a
+# forgotten variable degrades to the secure choice instead of an empty, invalid directive.
+# Caddy substitutes these at parse time, so `caddy validate` needs the variables set (or defaults).
+
+# ---------------------------------------------------------------------------------------------
+# Global options (the block with no site name must be first in the file).
+# ---------------------------------------------------------------------------------------------
+{
+	# Contact address registered with the certificate authority (CA). Let's Encrypt uses it only
+	# for expiry notices if automatic renewal ever fails.
+	email {$ACME_EMAIL}
+
+	# Which CA to ask for certificates. Analogy: a driving school has a practice test centre and
+	# the real one. The staging CA (https://acme-staging-v02.api.letsencrypt.org/directory) issues
+	# certificates browsers do not trust, but has no meaningful rate limit, so the first run proves
+	# the whole chain (DNS, port 80/443 reachable, challenge succeeds) without risking the real
+	# test centre's "too many failed attempts, come back in a week" lockout. Production Let's
+	# Encrypt is the default; switching is the single env var ACME_CA, never an edit to this file.
+	# After a staging success, change ACME_CA, and delete the caddy_data volume once so the
+	# untrusted staging certificate is not reused.
+	acme_ca {$ACME_CA:https://acme-v02.api.letsencrypt.org/directory}
+
+	servers {
+		# HTTP/3 runs over UDP 443. The VM's firewall (T111/T112) opens TCP only, and compose
+		# publishes only TCP, so by default Caddy would advertise "I speak h3" (Alt-Svc header)
+		# at an address browsers cannot actually reach, costing them a failed attempt before
+		# falling back. Listing only h1 and h2 stops the advertisement. Re-add h3 only after
+		# publishing and opening UDP 443.
+		protocols h1 h2
+	}
+
+	# Deliberately NOT set (see the ticket): `auto_https off` and `tls internal` would break
+	# certificate issuance, and HSTS is enabled later (T124) once the production certificate is
+	# confirmed, because a wrong HSTS header is remembered by browsers and cannot be undone.
+}
+
+# ---------------------------------------------------------------------------------------------
+# The one site. {$SITE_ADDRESS} is the public hostname. Naming a hostname here is what makes Caddy
+# obtain a certificate for it, serve HTTPS, and answer plain HTTP on port 80 with a redirect to
+# HTTPS (Caddy's default "automatic HTTPS"; no redirect rule is written by hand).
+# ---------------------------------------------------------------------------------------------
+{$SITE_ADDRESS} {
+	# Compress text responses (JSON, JS, CSS). zstd is preferred when the browser supports it, gzip
+	# is the universal fallback. Already-compressed responses (nginx gzips static files too) are
+	# left alone, and images are not compressed by default.
+	encode zstd gzip
+
+	# Flood and abuse guard (defence in depth: the gateway rate-limits per client IP, this limits the
+	# size of each request before it reaches the gateway). Analogy: the receptionist refuses a
+	# parcel that is clearly too big for the mailbox, without carrying it upstairs first. Without a
+	# cap a client could stream gigabytes into the 1 GB host. Over the limit gets HTTP 413: at once
+	# if Content-Length already exceeds it, otherwise as soon as the body read crosses it.
+	# Sizing: the largest legitimate body is a 5 MB profile photo (user-service
+	# ProfilePhotoOptions.MaxSizeBytes) or selfie, sent as one multipart POST; 6MB leaves room for
+	# the multipart envelope. Everything else the API accepts is tiny JSON.
+	#
+	# Timeouts: Caddy's defaults are kept on purpose. Its server read_header timeout (1 minute)
+	# already drops clients that dribble headers slowly (a "slowloris" attack), and by default it
+	# imposes no read/write cutoff on a request in progress, which is exactly what long-lived
+	# SignalR WebSocket connections (chat, notifications) need. A shorter timeout would cut them.
+	#
+	# BACKLOG (out of scope): per-IP rate limiting at the edge needs a plugin, which means a custom
+	# Caddy build. Today only the gateway rate-limits (using the real client IP, T126). A
+	# volumetric flood cannot be absorbed by the VM at all; a CDN/WAF in front is the later fix.
+	request_body {
+		max_size {$MAX_REQUEST_BODY:6MB}
+	}
+
+	# JSON access log on stdout, so `docker compose logs caddy` and the Docker log driver pick it
+	# up with no log files to rotate. Note: each entry contains the client IP address, which is
+	# personal data. Acceptable for a learning project; revisit before real users.
+	log {
+		output stdout
+		format json
+	}
+
+	# Browser-facing URL:  /api/user/auth/login
+	# Gateway-facing URL:  /user/auth/login
+	#
+	# Why handle_path and not handle: both match a path prefix and run their contents, but
+	# handle_path ALSO strips the matched prefix before passing the request on. The gateway's
+	# routes begin at /user, /chat, /discovery and so on, with no /api segment, so the prefix is a
+	# note to Caddy ("send this to the gateway") that the gateway must never see. Plain `handle`
+	# would forward /api/user/... unchanged and every call would 404. This is strip-prefix
+	# routing: the gateway's route table stays untouched.
+	# /api/health therefore arrives at the gateway as /health (its liveness endpoint). WebSocket
+	# upgrades (SignalR at /api/chat/hubs/chat and /api/notification/hubs/notifications) pass
+	# through reverse_proxy with no extra directive.
+	#
+	# Forwarded headers (verified against the Caddy docs, reverse_proxy page,
+	# https://caddyserver.com/docs/caddyfile/directives/reverse_proxy): reverse_proxy "sets or
+	# augments" X-Forwarded-For and sets X-Forwarded-Proto and X-Forwarded-Host, and unless the
+	# caller is listed in `trusted_proxies` (nothing is listed here, and nothing should be: Caddy is
+	# the outermost hop) it IGNORES any X-Forwarded-* values sent by the client "to prevent
+	# spoofing". So a browser that sends a fake X-Forwarded-For does not get it through; the
+	# gateway sees the value Caddy wrote. The docs do not spell out in one sentence that the
+	# written value is the TCP peer's address; that follows from "sets" plus the ignore rule and
+	# from Caddy's source, and should be confirmed with a live request after the first deploy (send
+	# `curl -H 'X-Forwarded-For: 1.2.3.4' https://<site>/api/health` and check the gateway sees the
+	# caller's real address, not 1.2.3.4). This is the property T126's trust model relies on: the
+	# gateway trusts X-Forwarded-For only from the Docker network, because Caddy has already
+	# replaced whatever the client typed.
+	handle_path /api/* {
+		reverse_proxy api-gateway:8080
+	}
+
+	# Everything else (the Angular app, its JS/CSS, the service worker, deep links such as
+	# /profile) is served by the nginx container. `handle` with no path is the catch-all and,
+	# unlike handle_path, strips nothing. The blocks are mutually exclusive (one match wins), so
+	# the specific /api/* block is written first and the catch-all last.
+	handle {
+		reverse_proxy web:80
+	}
+}

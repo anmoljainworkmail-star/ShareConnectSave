@@ -1618,6 +1618,7 @@ whose implementation or ticket should pick it up.
    Affects: T119, T120.
 
 5. **AC2 (untrusted sender) and AC3 (`X-Forwarded-Proto` -> `Request.Scheme`) cannot be exercised from localhost** (loopback is trusted by default; no endpoint echoes the scheme). Re-verify both through the real Caddy once T120 is up.
+   **Update 2026-12-23 (first manual deploy, `docs/deploy/FIRST-DEPLOY.md` step 19):** AC2 is now verified through the real Caddy: 12 sign-in calls with 12 different forged `X-Forwarded-For` values gave ten non-429 responses (502, user-service not running) then `429 429`, so the forged header was discarded and all calls shared one bucket. AC3 (`X-Forwarded-Proto` -> `Request.Scheme`) is still NOT verified; no endpoint echoes the scheme.
    Affects: T120, T124.
 
 6. **.NET 10 migration:** `HttpOverrides.IPNetwork` / `ForwardedHeadersOptions.KnownNetworks` become obsolete in favour of `KnownIPNetworks`.

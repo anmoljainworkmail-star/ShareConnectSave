@@ -146,7 +146,9 @@ If SSH access breaks, use the OCI console connection (Compute, instance, Console
 The concepts (TLS termination, why Caddy, trusted proxies, `172.16.0.0/12`, `X-Forwarded-For`) live in `GLOSSARY.md` (YARP / ASP.NET Core Reverse Proxy section) and README "Concepts I can explain cold". Operational notes only below.
 
 - Confirm the real Docker network range on the VM with `docker network inspect` during T119/T120; if it is not inside `172.16.0.0/12`, change the single env var `ForwardedHeaders__KnownNetworks__0` on the gateway.
-- Caddy has no rate limiting by default. Add timeouts plus `request_body { max_size }` in T120; a volumetric flood cannot be fixed from the VM (Cloudflare in front is the later upgrade).
+- Caddy has no rate limiting by default. T120 keeps Caddy's default timeouts and adds `request_body { max_size }` (env `MAX_REQUEST_BODY`, default 6MB, HTTP 413 beyond it); a volumetric flood cannot be fixed from the VM (Cloudflare in front is the later upgrade).
+- Offline validation (no DNS or ports needed), from the repo root in Git Bash: `docker run --rm -e SITE_ADDRESS=example.test -e ACME_EMAIL=you@example.test -v "$(pwd -W)/src/infra/prod/Caddyfile:/etc/caddy/Caddyfile:ro" caddy:2.11.4 caddy validate --config /etc/caddy/Caddyfile` (on Linux use `$(pwd)` instead of `$(pwd -W)`; in Git Bash prefix the command with `MSYS_NO_PATHCONV=1` if the path is mangled).
+- First run uses the staging CA: keep `ACME_CA` set to the staging URL in `.env`, run `docker compose --env-file .env -f docker-compose.prod.yml up -d web api-gateway caddy`, and watch `docker compose logs -f caddy` for "certificate obtained successfully". The browser will warn (staging certificates are untrusted); that is expected. To go live, remove `ACME_CA` from `.env`, run `docker volume rm karwan_caddy_data` after `docker compose down`, and bring the stack up again.
 
 **GHCR pull credentials (decide in T121/T123).** The SSH key (CI -> VM) and a GHCR read token (PAT with
 `read:packages`; VM -> GHCR) are different credentials. Both can live in GitHub Secrets; CI SSHes in with

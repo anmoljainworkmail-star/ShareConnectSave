@@ -68,29 +68,51 @@ public class KafkaUserVerifiedEventPublisher : IUserVerifiedEventPublisher
         // ordering WITHIN one user's own events, not across users — the
         // correct ordering guarantee for a per-user fact like "this user
         // became verified".
-        _producer.Produce(
-            Topic,
-            new Message<string, string> { Key = userId, Value = json },
-            deliveryReport =>
-            {
-                if (deliveryReport.Error.IsError)
+        //
+        // T116 - a broker problem must never become a request failure: the
+        // try/catch below covers the one way Produce() can still throw on the
+        // calling thread (for example a ProduceException when librdkafka's
+        // local queue is full because the broker has been unreachable for a
+        // long time). The user is already verified and saved by the time we
+        // get here, so the right reaction is the same as for an asynchronous
+        // delivery failure: log it with enough detail to replay by hand, and
+        // carry on. Without this, an unreachable broker would turn a
+        // successful verification into an HTTP 500.
+        try
+        {
+            _producer.Produce(
+                Topic,
+                new Message<string, string> { Key = userId, Value = json },
+                deliveryReport =>
                 {
-                    // Structured logging on publish failure: service name,
-                    // topic, user_id, and the exception reason are all
-                    // captured here because — with no outbox table backing
-                    // this producer — this log line is the ONLY record that a
-                    // user.verified event was ever lost. Without this, the
-                    // failure is invisible: the HTTP request already
-                    // succeeded (by design, per this ticket's scope), so
-                    // nothing else would ever surface it.
-                    _logger.LogError(
-                        "Failed to publish {Event} to Kafka topic {Topic} for user {UserId}: {Reason}",
-                        nameof(UserVerifiedEvent),
-                        Topic,
-                        userId,
-                        deliveryReport.Error.Reason);
-                }
-            });
+                    if (deliveryReport.Error.IsError)
+                    {
+                        // Structured logging on publish failure: service name,
+                        // topic, user_id, and the exception reason are all
+                        // captured here because — with no outbox table backing
+                        // this producer — this log line is the ONLY record that a
+                        // user.verified event was ever lost. Without this, the
+                        // failure is invisible: the HTTP request already
+                        // succeeded (by design, per this ticket's scope), so
+                        // nothing else would ever surface it.
+                        _logger.LogError(
+                            "Failed to publish {Event} to Kafka topic {Topic} for user {UserId}: {Reason}",
+                            nameof(UserVerifiedEvent),
+                            Topic,
+                            userId,
+                            deliveryReport.Error.Reason);
+                    }
+                });
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(
+                ex,
+                "Could not enqueue {Event} to Kafka topic {Topic} for user {UserId}; event dropped.",
+                nameof(UserVerifiedEvent),
+                Topic,
+                userId);
+        }
     }
 
     // No IDisposable here: IProducer<string,string> is itself registered as

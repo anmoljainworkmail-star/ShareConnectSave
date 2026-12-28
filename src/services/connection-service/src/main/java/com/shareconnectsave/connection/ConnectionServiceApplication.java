@@ -14,7 +14,7 @@ import org.springframework.scheduling.annotation.EnableScheduling;
 //
 // @EnableScheduling: turns on Spring's @Scheduled processing for the whole
 // application context — without it, ConnectionExpiryScheduler's
-// @Scheduled(fixedRate = ...) method is just a plain unannotated-looking
+// @Scheduled method is just a plain unannotated-looking
 // method that Spring never calls. This is a startup-time switch (like
 // @EnableJpaRepositories), which is why it lives on the composition root
 // rather than on ConnectionExpiryScheduler itself; this is also the FIRST

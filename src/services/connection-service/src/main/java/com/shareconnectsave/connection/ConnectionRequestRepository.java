@@ -22,12 +22,32 @@ public interface ConnectionRequestRepository extends JpaRepository<ConnectionReq
     // GET /connections/pending: inbound requests only — a user's own
     // outbound PENDING requests are a different question (see
     // countByRequesterIdAndStatus below) with no endpoint of its own yet.
-    List<ConnectionRequest> findByRecipientIdAndStatus(Long recipientId, ConnectionStatus status);
+    //
+    // Lazy expiry (T116): "ExpiresAtAfter" makes the DEADLINE part of the read,
+    // not something the nightly sweep has to have already applied. A PENDING
+    // row whose expires_at has passed is, as far as any reader is concerned,
+    // already EXPIRED; the sweep only tidies the stored status afterwards. That
+    // is what lets the cloud sweep run once a night without users ever seeing
+    // a stale request. The caller passes "now" so this stays testable with a
+    // fixed instant (same convention as the stats query below).
+    List<ConnectionRequest> findByRecipientIdAndStatusAndExpiresAtAfter(
+            Long recipientId, ConnectionStatus status, Instant now);
 
     // Backs the request-limit throttle in createConnection: "how many
     // PENDING requests has this requester already sent" is compared against
-    // IRequestLimitCache.getLimit(requesterId).
-    long countByRequesterIdAndStatus(Long requesterId, ConnectionStatus status);
+    // IRequestLimitCache.getLimit(requesterId). Same lazy-expiry predicate as
+    // above: a request already past its deadline must not keep counting
+    // against the sender's limit just because the sweep has not run yet.
+    long countByRequesterIdAndStatusAndExpiresAtAfter(Long requesterId, ConnectionStatus status, Instant now);
+
+    // Lazy-expiry support for createConnection: finds this exact pair's
+    // PENDING row if (and only if) it is already past its deadline but still
+    // stored as PENDING. The filtered unique index on (requester, recipient)
+    // WHERE status = 'PENDING' would otherwise reject a legitimate re-request
+    // with a 409 until the sweep flipped the old row, which with a nightly
+    // sweep could be many hours.
+    Optional<ConnectionRequest> findByRequesterIdAndRecipientIdAndStatusAndExpiresAtBefore(
+            Long requesterId, Long recipientId, ConnectionStatus status, Instant now);
 
     // "Does this user (either as requester OR recipient) already have an
     // ACCEPTED connection" — the query behind the platform-wide "one active

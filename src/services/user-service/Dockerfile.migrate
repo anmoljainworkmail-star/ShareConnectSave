@@ -1,0 +1,101 @@
+# T116 - user-service MIGRATION JOB image (karwan-user-service-migrate).
+#
+# Plain English first: the Java services create their own tables when they
+# start (Flyway), but user-service has EF Core migrations that nothing ever
+# applies - locally the Tech Lead types `dotnet ef database update` by hand. In
+# the cloud the only machine the Azure SQL firewall lets in is the VM, so the
+# schema has to be built FROM the VM, once, BEFORE the new version starts.
+# Analogy: the builders finish the shelves before the shop opens; the shop
+# assistants (the running service) never carry tools around during opening hours.
+#
+# Patterns demonstrated:
+# - Immutable artifact + one-shot job: schema change is its own deliberate
+#   release step with its own image, not a side effect of app startup (which is
+#   why Program.cs deliberately has no Migrate() call).
+# - Single Responsibility (SOLID S): this image only migrates; the service image
+#   (Dockerfile) only serves traffic and carries no EF CLI, no SDK.
+#
+# Build context is the user-service folder, exactly like Dockerfile (it also does
+# `COPY user-service.csproj`), so run from the repo root:
+#   docker build -f src/services/user-service/Dockerfile.migrate \
+#     --build-arg MIGRATION_RID=linux-x64 \
+#     -t karwan-user-service-migrate:local src/services/user-service
+#
+# Pattern: CROSS-COMPILATION (build platform vs target platform), same reasoning
+# as the other Dockerfiles in this repo (T118). Analogy: a translator who
+# prepares a book for readers abroad does the translating at their own desk, not
+# by emulating the readers' country. The SDK stage runs natively on the machine
+# doing the build ($BUILDPLATFORM, fast, no CPU emulation), yet the bundle it
+# produces is compiled FOR the CPU named by MIGRATION_RID, because a
+# self-contained single-file executable is machine code, not portable bytecode.
+# That is the difference from the service image, whose framework-dependent DLLs
+# run anywhere. The RID is a build argument, never written into the file:
+# linux-x64 for today's x86 host, linux-arm64 by changing the argument.
+# Keep it consistent with the image's target platform (--platform): the runtime
+# stage below follows --platform, the bundle follows MIGRATION_RID.
+FROM --platform=$BUILDPLATFORM mcr.microsoft.com/dotnet/sdk:9.0 AS build
+
+# No Hardcoded Config: default linux-x64 is only the default value of the build
+# argument. Declared AFTER FROM because an ARG before FROM is not visible inside
+# the stage.
+ARG MIGRATION_RID=linux-x64
+
+# Pinned tool version: dotnet-ef is a global tool, not a NuGet package of the
+# project, and the repo has no .config/dotnet-tools.json, so the image installs it
+# itself. Pinned (never "latest") so the same Dockerfile builds the same bundle
+# next month. It matches the major.minor of the project's EF Core packages
+# (Microsoft.EntityFrameworkCore.* 9.0.9 in user-service.csproj) - an older tool
+# refuses to work with a newer EF Core runtime. Installed to its own folder so it
+# needs no PATH changes. It is its own layer, before the source COPY, so Docker
+# caches it across source edits.
+ARG EF_TOOL_VERSION=9.0.9
+RUN dotnet tool install dotnet-ef --version ${EF_TOOL_VERSION} --tool-path /tools
+
+WORKDIR /src
+COPY . .
+
+# Why the dummy connection string: the design-time factory
+# (Infrastructure/AppDbContextFactory.cs) throws when ConnectionStrings__UserDb
+# is unset, and `dotnet ef` instantiates it while creating the bundle. The value
+# is a placeholder with no credentials, set on this one RUN only (a shell
+# variable prefix, not an ENV instruction), so it is never baked into any layer's
+# environment and never reaches the final image. Nothing connects to a database
+# here: building a bundle only packages the migration code.
+#
+# How the real connection arrives: the bundle runs the same factory at RUN time,
+# so setting ConnectionStrings__UserDb on the container (the same env var the
+# service itself uses) is enough; `--connection "<string>"` on the command line
+# overrides it. Idempotency: the bundle reads the __EFMigrationsHistory table,
+# applies only the migrations not yet recorded, and on a second run reports that
+# the database is already up to date and changes nothing.
+RUN ConnectionStrings__UserDb="Server=build-time-placeholder;Database=build-time-placeholder" \
+    /tools/dotnet-ef migrations bundle \
+        --self-contained \
+        -r ${MIGRATION_RID} \
+        --configuration Release \
+        --output /out/efbundle \
+        --force
+
+# Runtime stage: a self-contained bundle carries its own .NET runtime, so the
+# final image needs only the native OS libraries the runtime links against
+# (libssl, libicu, ...) - runtime-deps, not runtime, not aspnet, not the SDK.
+# Small image, small attack surface, and it fits the ~256m ceiling the job gets
+# in the 1 GB-host slice.
+FROM mcr.microsoft.com/dotnet/runtime-deps:9.0 AS runtime
+WORKDIR /app
+
+# --chmod makes the executable bit independent of how the build stage left it.
+COPY --from=build --chmod=755 /out/efbundle /app/efbundle
+
+# Least privilege: this job holds database credentials for a few seconds, so it
+# does not need root. `app` (uid in APP_UID) ships in the .NET 8+ base images.
+# Note: the repo's other images still run as root; this one is stricter on
+# purpose. A single-file bundle may unpack helper files at start, so point that
+# at /tmp, which any user can write to.
+ENV DOTNET_BUNDLE_EXTRACT_BASE_DIR=/tmp/bundle-extract
+USER $APP_UID
+
+# ConnectionStrings__UserDb is supplied at run time by the deploy script (T123),
+# never baked in. Extra arguments passed to `docker run` reach the bundle, e.g.
+# `--connection "<string>"` or `--verbose`.
+ENTRYPOINT ["/app/efbundle"]

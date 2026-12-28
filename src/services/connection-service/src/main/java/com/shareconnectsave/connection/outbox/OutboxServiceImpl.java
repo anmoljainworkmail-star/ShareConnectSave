@@ -3,6 +3,7 @@ package com.shareconnectsave.connection.outbox;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.RequiredArgsConstructor;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Service;
 
 import java.util.UUID;
@@ -28,6 +29,7 @@ public class OutboxServiceImpl implements IOutboxService {
 
     private final OutboxRepository outboxRepository;
     private final ObjectMapper objectMapper;
+    private final ApplicationEventPublisher eventPublisher;
 
     @Override
     public void publish(String topic, String partitionKey, String eventId, Object payload) {
@@ -47,6 +49,18 @@ public class OutboxServiceImpl implements IOutboxService {
                 .build();
 
         outboxRepository.save(outboxEvent);
+
+        // Push-first relay (Observer + Transactional Outbox): ring the
+        // doorbell, but only AFTER the caller's transaction commits. Spring
+        // holds this event back until then (OutboxRelay listens with
+        // @TransactionalEventListener(AFTER_COMMIT)), so the relay can never
+        // look for a row that is not yet visible, and a rolled-back business
+        // transaction never rings the bell at all. The row itself is still
+        // written in the SAME transaction as the business data above; this
+        // line only adds a wake-up hint and changes nothing about atomicity.
+        // If the process dies between commit and bell, the row is still
+        // PENDING and the startup drain / safety poll delivers it.
+        eventPublisher.publishEvent(new OutboxEventRecorded(outboxEvent.getId()));
     }
 
     private String serialize(String topic, Object payload) {

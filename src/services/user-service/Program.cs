@@ -1,6 +1,7 @@
 using Confluent.Kafka;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
 using user_service.Configuration;
 using user_service.Contracts;
 using user_service.Events;
@@ -62,9 +63,43 @@ builder.Services.AddProblemDetails();
 // ConnectionStrings__UserDb (double underscore is the documented separator
 // for nested keys). Same env var name AppDbContextFactory already reads for
 // `dotnet ef` — one source of truth for both design-time and run-time.
-builder.Services.AddDbContext<AppDbContext>(options =>
-    options.UseSqlServer(builder.Configuration.GetConnectionString("UserDb")
-        ?? throw new InvalidOperationException("ConnectionStrings__UserDb is not set")));
+//
+// T116 - Retry with backoff (transient fault handling): the cloud database is
+// an Azure SQL free database that pauses when idle and takes 30-60 s to resume,
+// so the first connection after a quiet spell can fail or time out. EF Core's
+// SqlServer execution strategy re-runs the failed command after a growing
+// delay; it only retries errors SQL Server classifies as transient (database
+// resuming, throttling, network blip), never permanent ones (bad login,
+// missing table), so it cannot hide a real bug. This is the .NET counterpart of
+// the Resilience4j Decorator in discovery-service. The three numbers come from
+// IOptions<DatabaseResilienceOptions> (Dependency Inversion + twelve-factor
+// config), validated at startup so a bad value stops the boot instead of
+// silently disabling the protection. Trade-off to know: a retrying strategy
+// makes EF reject a user-started BeginTransaction()/TransactionScope unless it
+// is wrapped in CreateExecutionStrategy().Execute(...) - user-service has none
+// today (grep checked at T116), so enabling it is safe; a future transaction
+// must use the strategy wrapper.
+builder.Services.AddOptions<DatabaseResilienceOptions>()
+    .Bind(builder.Configuration.GetSection(DatabaseResilienceOptions.SectionName))
+    .ValidateDataAnnotations()
+    .ValidateOnStart();
+
+builder.Services.AddDbContext<AppDbContext>((serviceProvider, options) =>
+{
+    var resilience = serviceProvider.GetRequiredService<IOptions<DatabaseResilienceOptions>>().Value;
+
+    options.UseSqlServer(
+        builder.Configuration.GetConnectionString("UserDb")
+            ?? throw new InvalidOperationException("ConnectionStrings__UserDb is not set"),
+        sql =>
+        {
+            sql.EnableRetryOnFailure(
+                maxRetryCount: resilience.MaxRetryCount,
+                maxRetryDelay: TimeSpan.FromSeconds(resilience.MaxRetryDelaySeconds),
+                errorNumbersToAdd: null);
+            sql.CommandTimeout(resilience.CommandTimeoutSeconds);
+        });
+});
 
 // Dependency Inversion (SOLID D): endpoints (T016+) will ask the DI container
 // for IUserRepository/IOtpRepository/IIdentityVerificationRepository, never
@@ -250,26 +285,43 @@ builder.Services.AddSingleton<IJwtIssuer, JwtIssuer>();
 // read as a flat key (same category as TwilioClient's TWILIO_ACCOUNT_SID
 // reads), not a structured IOptions<T> section like JwtIssuerOptions/
 // OtpOptions above - there is only one value here, not a group of related
-// settings that benefit from a typed options class. Fails fast at startup,
-// not on the first publish attempt, if misconfigured.
-var kafkaBootstrapServers = builder.Configuration["KAFKA_BOOTSTRAP"]
-    ?? throw new InvalidOperationException("KAFKA_BOOTSTRAP is not set");
+// settings that benefit from a typed options class.
+//
+// T116 - Graceful degradation (a missing OPTIONAL dependency must be a log
+// line, not a crash): this used to throw when KAFKA_BOOTSTRAP was unset, which
+// turned "no message broker" into "the whole service, including login, will
+// not start". The deployed slice (Plan B, 1 GB host) deliberately runs
+// user-service WITHOUT Kafka, and the user.verified event is a side effect of
+// verification, not part of verifying. So: unset or blank -> register a no-op
+// publisher (Null Object pattern - a do-nothing stand-in that implements the
+// same interface so callers never need an "if (kafkaEnabled)" branch; analogy:
+// a mailbox that politely swallows letters when no postman is configured).
+// Set -> exactly the previous behaviour. Local dev is unchanged because
+// docker-compose.yml always supplies KAFKA_BOOTSTRAP.
+var kafkaBootstrapServers = builder.Configuration["KAFKA_BOOTSTRAP"];
 
-// Singleton (via DI container, classic pattern from CLAUDE.md's pattern
-// table): Confluent.Kafka's IProducer<> is explicitly designed to be built
-// ONCE and reused for the lifetime of the process - it owns a connection
-// pool and internal batching buffer that a new instance per request/publish
-// would defeat entirely, the same "one shared instance" reasoning as
-// JwtIssuer's RSA keypair above. The DI container disposes this instance
-// (and flushes any buffered messages) at shutdown.
-builder.Services.AddSingleton<IProducer<string, string>>(_ =>
-    new ProducerBuilder<string, string>(new ProducerConfig { BootstrapServers = kafkaBootstrapServers }).Build());
+if (string.IsNullOrWhiteSpace(kafkaBootstrapServers))
+{
+    builder.Services.AddSingleton<IUserVerifiedEventPublisher, NoOpUserVerifiedEventPublisher>();
+}
+else
+{
+    // Singleton (via DI container, classic pattern from CLAUDE.md's pattern
+    // table): Confluent.Kafka's IProducer<> is explicitly designed to be built
+    // ONCE and reused for the lifetime of the process - it owns a connection
+    // pool and internal batching buffer that a new instance per request/publish
+    // would defeat entirely, the same "one shared instance" reasoning as
+    // JwtIssuer's RSA keypair above. The DI container disposes this instance
+    // (and flushes any buffered messages) at shutdown.
+    builder.Services.AddSingleton<IProducer<string, string>>(_ =>
+        new ProducerBuilder<string, string>(new ProducerConfig { BootstrapServers = kafkaBootstrapServers }).Build());
 
-// Dependency Inversion (SOLID D): OtpService asks the DI container for
-// IUserVerifiedEventPublisher, never for Confluent.Kafka's IProducer<>
-// directly - see that interface's own comment for why. Singleton to match
-// the one-producer-per-process IProducer<> it wraps.
-builder.Services.AddSingleton<IUserVerifiedEventPublisher, KafkaUserVerifiedEventPublisher>();
+    // Dependency Inversion (SOLID D): OtpService asks the DI container for
+    // IUserVerifiedEventPublisher, never for Confluent.Kafka's IProducer<>
+    // directly - see that interface's own comment for why. Singleton to match
+    // the one-producer-per-process IProducer<> it wraps.
+    builder.Services.AddSingleton<IUserVerifiedEventPublisher, KafkaUserVerifiedEventPublisher>();
+}
 
 var app = builder.Build();
 

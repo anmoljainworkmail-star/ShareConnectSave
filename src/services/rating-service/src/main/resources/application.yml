@@ -140,6 +140,18 @@ rating:
     suspension:
       threshold: ${RATING_REPORT_SUSPENSION_THRESHOLD:3}
 
+# T116: idle-aware background work. Plain English first: a serverless database
+# that is knocked on by timers all day never gets to sleep, and is billed for
+# every awake minute. Real work is pushed (OutboxRelay is woken right after a
+# commit); this value is only the slow safety net. The default reproduces the
+# old local behaviour exactly.
+outbox:
+  relay:
+    # Safety-net poll of the outbox table, in ms (env OUTBOX_RELAY_SAFETY_POLL_MS).
+    # Local default 500 = unchanged. Cloud: 86400000 (24 h); delivery is then
+    # driven by the after-commit nudge plus one drain at startup.
+    safety-poll-ms: ${OUTBOX_RELAY_SAFETY_POLL_MS:500}
+
 management:
   endpoints:
     web:
@@ -151,6 +163,17 @@ management:
         # gateway-fronted microservice should not expose beyond its own
         # liveness/readiness check.
         include: health,info
+  endpoint:
+    health:
+      # T116: Liveness vs readiness. Plain English: "is the process alive?" is
+      # a different question from "can it reach its database?". Enabling the
+      # probe groups adds /actuator/health/liveness and /readiness, neither of
+      # which runs a database query. A container healthcheck that calls plain
+      # /actuator/health runs the DataSource check every interval and keeps a
+      # serverless database awake, so the production healthcheck (T119) calls
+      # /actuator/health/liveness instead. Plain /actuator/health is unchanged.
+      probes:
+        enabled: true
 
 ---
 # docker profile intentionally omitted; datasource creds injected via env
@@ -222,3 +245,70 @@ spring:
 logging:
   level:
     com.shareconnectsave.rating: INFO
+
+---
+# cloud profile (T116) - ONLY pool and driver-timeout settings, deliberately
+# nothing else. Run it ALONGSIDE the profile that supplies the datasource:
+#   SPRING_PROFILES_ACTIVE=prod,cloud
+# This document must never set spring.datasource.url/username/password: the
+# long comment above the dev profile (rating-service) explains that adding a
+# datasource block under a profile that does not own the credentials
+# reintroduces SQL Server error 18456 ("Login failed for user ''"). Here the
+# credentials stay wherever they came from (the prod document / env vars), and
+# this profile only changes HOW PATIENTLY we connect.
+#
+# Fail-fast vs wait-and-recover, plain English first: Azure SQL's free tier
+# switches itself off when nobody uses it and takes 30 to 60 seconds to switch
+# back on at the first knock. A customer who gives up after 15 seconds (the
+# defaults: JDBC loginTimeout 15 s, Hikari connection-timeout 30 s, Hikari
+# initialization-fail-timeout 1 ms = crash at boot) would make the container
+# crash-loop on a sleeping database. These settings make the service wait.
+#
+# Every value is env-driven with a documented default so the same image can be
+# tuned without a rebuild (No Hardcoded Config). Local dev never activates this
+# profile, so local behaviour is unchanged. Names are shared across services
+# on purpose: each service runs in its own container with its own environment.
+spring:
+  config:
+    activate:
+      on-profile: cloud
+
+  datasource:
+    hikari:
+      # Must exceed the ~60 s resume time, and exceed the JDBC loginTimeout
+      # below, so Hikari does not give up on a connection attempt the driver
+      # is still legitimately retrying. Flyway runs through this same pool at
+      # startup, so it also gets this patience.
+      connection-timeout: ${DB_POOL_CONNECTION_TIMEOUT_MS:120000}
+      # Negative = do not even try to connect when the pool is created, never
+      # fail startup because of the pool. The first real use (Flyway) waits up
+      # to connection-timeout for the database to wake. Hikari's default (1)
+      # means "fail fast at boot", exactly the crash-loop we must avoid.
+      initialization-fail-timeout: ${DB_POOL_INIT_FAIL_TIMEOUT_MS:-1}
+      # Small: the free database has a low concurrent-worker cap.
+      maximum-pool-size: ${DB_POOL_MAX_SIZE:4}
+      # 0 = the pool never opens connections on a timer or to "stay warm";
+      # connections appear only when real work asks for one. A timer-driven
+      # connection would keep the serverless database awake all month.
+      minimum-idle: ${DB_POOL_MIN_IDLE:0}
+      # 0 = disabled. Keepalive pings are queries on a timer; forbidden here.
+      keepalive-time: ${DB_POOL_KEEPALIVE_MS:0}
+      # Retire idle connections after 5 min (closing costs the database
+      # nothing; Hikari does not replace them while minimum-idle is 0).
+      idle-timeout: ${DB_POOL_IDLE_TIMEOUT_MS:300000}
+      # Below Azure's idle-connection cut (about 25 min, verify) so a pooled
+      # connection is retired by us before the gateway silently kills it.
+      max-lifetime: ${DB_POOL_MAX_LIFETIME_MS:1200000}
+      # Passed to the SQL Server driver as connection properties, which is
+      # why they work no matter how the JDBC URL was supplied (composed from
+      # *_DB_HOST in prod, or a full SPRING_DATASOURCE_URL). Names verified
+      # against mssql-jdbc 12.6.4 (pinned by Spring Boot 3.3.5).
+      data-source-properties:
+        # Seconds the driver may spend logging in, retries included. Above
+        # the 60 s resume time; keep it below connection-timeout above.
+        loginTimeout: ${DB_LOGIN_TIMEOUT_SEC:90}
+        # The driver itself retries transient login errors (such as Azure's
+        # 40613 "database not currently available") this many times ...
+        connectRetryCount: ${DB_CONNECT_RETRY_COUNT:5}
+        # ... waiting this many seconds between attempts (driver range 1-60).
+        connectRetryInterval: ${DB_CONNECT_RETRY_INTERVAL_SEC:10}

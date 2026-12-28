@@ -105,8 +105,14 @@ public class ConnectionServiceImpl implements ConnectionService {
         // scale-out misses, while RatingServiceClient's circuit breaker
         // ensures this request never blocks indefinitely on Rating Service
         // outages.
+        //
+        // Lazy expiry (T116): only requests still inside their deadline count
+        // against the limit. A request that has timed out but has not yet been
+        // swept to EXPIRED (the cloud sweep runs once a night) is already dead
+        // to the user and must not keep throttling them.
+        Instant now = Instant.now();
         long pendingOutboundCount = connectionRequestRepository
-                .countByRequesterIdAndStatus(requesterId, ConnectionStatus.PENDING);
+                .countByRequesterIdAndStatusAndExpiresAtAfter(requesterId, ConnectionStatus.PENDING, now);
         int limit = requestLimitCache.getLimit(requesterId);
         if (pendingOutboundCount >= limit) {
             throw new RequestLimitExceededException(requesterId, limit);
@@ -119,7 +125,25 @@ public class ConnectionServiceImpl implements ConnectionService {
             throw new ActiveConnectionExistsException(requesterId);
         }
 
-        Instant now = Instant.now();
+        // Lazy expiry (T116): if this exact pair still has a PENDING row that
+        // is past its deadline but not yet swept, settle it now, through the
+        // same expireConnectionRequest path (and the same connection.expired
+        // outbox event) the sweep would have used. Otherwise the filtered
+        // unique index on PENDING (requester, recipient) rejects the INSERT
+        // below with a 409 until the nightly sweep runs. flush() forces the
+        // UPDATE to the database BEFORE the INSERT: Hibernate otherwise runs
+        // pending INSERTs ahead of UPDATEs at flush time, which would hit the
+        // unique index first. Self-invocation is fine here: we are already
+        // inside this method's transaction, so expireConnectionRequest just
+        // joins it (REQUIRED).
+        connectionRequestRepository
+                .findByRequesterIdAndRecipientIdAndStatusAndExpiresAtBefore(
+                        requesterId, dto.recipientId(), ConnectionStatus.PENDING, now)
+                .ifPresent(stale -> {
+                    expireConnectionRequest(stale.getId());
+                    connectionRequestRepository.flush();
+                });
+
         ConnectionRequest connectionRequest = ConnectionRequest.builder()
                 .requesterId(requesterId)
                 .recipientId(dto.recipientId())
@@ -176,6 +200,7 @@ public class ConnectionServiceImpl implements ConnectionService {
         requireRecipient(connectionRequest, callerId);
 
         // Guard 2: state validity.
+        assertNotPastDeadline(connectionRequest, ConnectionStatus.ACCEPTED);
         assertValidTransition(connectionRequest.getStatus(), ConnectionStatus.ACCEPTED);
 
         // Guard 3: neither party may already be in an ACCEPTED connection
@@ -244,6 +269,7 @@ public class ConnectionServiceImpl implements ConnectionService {
 
         // Same guard order as acceptConnection: ownership before state.
         requireRecipient(connectionRequest, callerId);
+        assertNotPastDeadline(connectionRequest, ConnectionStatus.DECLINED);
         assertValidTransition(connectionRequest.getStatus(), ConnectionStatus.DECLINED);
 
         // No outbox/saga write here: decline is a terminal, single-service
@@ -258,7 +284,10 @@ public class ConnectionServiceImpl implements ConnectionService {
 
     @Override
     public List<ConnectionResponse> getPendingInbound(Long userId) {
-        return connectionRequestRepository.findByRecipientIdAndStatus(userId, ConnectionStatus.PENDING)
+        // Lazy expiry (T116): the deadline is part of the read, so a request that
+        // timed out is already gone from the list even before the sweep runs.
+        return connectionRequestRepository
+                .findByRecipientIdAndStatusAndExpiresAtAfter(userId, ConnectionStatus.PENDING, Instant.now())
                 .stream()
                 .map(connectionMapper::toResponse)
                 .toList();
@@ -439,7 +468,7 @@ public class ConnectionServiceImpl implements ConnectionService {
             throw ForbiddenConnectionActionException.notParticipant(connectionId, callerId);
         }
 
-        return connectionMapper.toResponse(connectionRequest);
+        return toResponseLazilyExpired(connectionRequest);
     }
 
     // Saga (Choreography), the closing step: Chat Service decided the
@@ -495,6 +524,36 @@ public class ConnectionServiceImpl implements ConnectionService {
                     sagaStateRepository.save(saga);
                 },
                 () -> log.warn("No saga_state row for connection {}, completed the connection only", connectionId));
+    }
+
+    // Lazy expiry (T116), plain English first: a milk carton is off the moment
+    // its date passes, not the moment someone gets round to throwing it away.
+    // The scheduler is the person who throws cartons away (once a night in the
+    // cloud); these helpers are every reader checking the date themselves, so
+    // a late sweep can never show anyone an off carton. A PENDING request past
+    // its deadline cannot be accepted or declined: it fails exactly like an
+    // already-swept (EXPIRED) row would, with the same 409 from
+    // InvalidStateTransitionException, so callers cannot tell the difference.
+    private void assertNotPastDeadline(ConnectionRequest connectionRequest, ConnectionStatus to) {
+        if (isPastDeadline(connectionRequest)) {
+            throw new InvalidStateTransitionException(ConnectionStatus.EXPIRED, to);
+        }
+    }
+
+    private boolean isPastDeadline(ConnectionRequest connectionRequest) {
+        return connectionRequest.getStatus() == ConnectionStatus.PENDING
+                && connectionRequest.getExpiresAt().isBefore(Instant.now());
+    }
+
+    // Single-row read path (GET /connections/{id}): report the status the row
+    // WILL have once swept, without writing anything on a GET.
+    private ConnectionResponse toResponseLazilyExpired(ConnectionRequest connectionRequest) {
+        ConnectionResponse response = connectionMapper.toResponse(connectionRequest);
+        if (!isPastDeadline(connectionRequest)) {
+            return response;
+        }
+        return new ConnectionResponse(response.id(), response.requesterId(), response.recipientId(),
+                ConnectionStatus.EXPIRED, response.createdAt(), response.expiresAt());
     }
 
     private ConnectionRequest requireConnection(Long connectionId) {

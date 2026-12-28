@@ -201,6 +201,22 @@ The first connection to a paused free database takes roughly 30 to 60 seconds wh
 - A laptop IP must never be left in the firewall rules.
 - The four databases are empty until the migration job runs (T116).
 
+### Database migration job (T116)
+
+**What it is.** `karwan-user-service-migrate` is an EF Core migrations bundle (a self-contained executable) in a tiny `runtime-deps` image, built from `src/services/user-service/Dockerfile.migrate`. It applies every pending user-service migration and exits. The Java services keep applying their own schema through Flyway at startup (unchanged); user-service never migrates itself (no `Migrate()` in `Program.cs`), so this job is the only thing that creates its tables.
+
+**How it is meant to run.** One-shot, from the VM (the only IP the Azure firewall allows), before the new user-service version starts. `deploy.sh` will invoke it in T123; until then run it by hand. It reads the connection string from `ConnectionStrings__UserDb`, the same env var the service uses (a `--connection "<string>"` argument overrides it). Running it again is safe: it applies only migrations missing from `__EFMigrationsHistory` and otherwise reports that the database is up to date. The first run against a paused free database may take 30 to 60 seconds while it resumes; the connection string template above already carries `Connection Timeout=60`.
+
+**Runtime identifier.** The bundle is machine code for one CPU, chosen by the build argument `MIGRATION_RID` (default `linux-x64` for the current x86 VM; `linux-arm64` for the opt-in arm64 path). The RID is never written in the Dockerfile. Keep it consistent with the image platform if you pass `--platform`.
+
+**Build command** (repo root; the build context is the user-service folder, same as that service's own Dockerfile):
+
+```
+docker build -f src/services/user-service/Dockerfile.migrate --build-arg MIGRATION_RID=linux-x64 -t karwan-user-service-migrate:local src/services/user-service
+```
+
+**DECISION: DDL under the application's own database login is consciously deferred.** The job runs with the same SQL login the service uses, so that login can create and alter tables, which is more power than everyday reads and writes need. The safer pattern (a separate, elevated login used only by the migration step, with DDL removed from the application login) is the open "Prod schema-migration strategy is undecided" backlog item in `PROGRESS.md`. It is accepted as a known risk for now because the database holds a single service's data, the firewall allows one IP, and splitting logins needs a deployment-credential design that no ticket covers yet. Revisit it together with that backlog item; when it is decided, only the credential passed to this job and the application's grants change, not the job's design.
+
 ## Cost guardrails
 
 - Budget alert: $1 per month, alerts at 50% and 100% (set up: yes / no)

@@ -144,6 +144,10 @@ jobs:
               - 'src/services/api-gateway/**'
             user-service:
               - 'src/services/user-service/**'
+            # The migration job image is built from the same folder: the EF migrations live in
+            # user-service, so any change there (a new migration included) rebuilds it too.
+            user-service-migrate:
+              - 'src/services/user-service/**'
             chat-service:
               - 'src/services/chat-service/**'
             notification-service:
@@ -175,13 +179,16 @@ jobs:
             {"name":"user-service","kind":"dotnet","context":"src/services/user-service","file":"src/services/user-service/Dockerfile"},
             {"name":"chat-service","kind":"dotnet","context":"src/services/chat-service","file":"src/services/chat-service/Dockerfile"},
             {"name":"notification-service","kind":"dotnet","context":"src/services/notification-service","file":"src/services/notification-service/Dockerfile"},
+            {"name":"user-service-migrate","kind":"dotnet","context":"src/services/user-service","file":"src/services/user-service/Dockerfile.migrate"},
             {"name":"web","kind":"web","context":"src/frontend","file":"src/frontend/Dockerfile"}
           ]'
-          # TODO(T116): when the user-service migration image exists, add ONE more entry
-          # to the catalog above, using the Dockerfile name/location T116 settled on:
-          #   {"name":"user-service-migrate","kind":"dotnet","context":"src/services/user-service","file":"src/services/user-service/<T116 dockerfile name>"}
-          # and add a filter for it (or reuse the user-service one) in the step above.
-          # The test, images, retag and summary jobs need no other edit.
+          # user-service-migrate (T116): the one-shot EF migration job the VM runs between
+          # "pull images" and "up -d" (compose profile `jobs`). It is NOT a service, but it is
+          # published like one so the VM pulls it by the same IMAGE_TAG.
+          # Caveat: Dockerfile.migrate compiles a self-contained bundle for MIGRATION_RID, which
+          # defaults to linux-x64. That matches the default PLATFORMS (linux/amd64). If PLATFORMS
+          # ever gains linux/arm64, this image must pass a per-platform RID first, or the arm64
+          # variant would hold an x64 bundle that cannot start.
 
           # A change to this workflow file rebuilds everything. That is also what guarantees
           # the very first run (no :main images exist yet) builds all images.

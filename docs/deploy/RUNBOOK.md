@@ -190,7 +190,8 @@ The first connection to a paused free database takes roughly 30 to 60 seconds wh
 ### Connection-string templates (placeholders only, no passwords here)
 
 - .NET (user-service, `ConnectionStrings__UserDb` via `USER_DB_CONNECTION`):
-  `Server=tcp:karwan-sql.database.windows.net,1433;Initial Catalog=UserServiceDb;User ID=<login>;Password=<from secret>;Encrypt=True;TrustServerCertificate=False;Connection Timeout=60;`
+  `Server=tcp:karwan-sql.database.windows.net,1433;Initial Catalog=UserServiceDb;User ID=<login>;Password=<from secret>;Encrypt=True;TrustServerCertificate=False;Connection Timeout=90;ConnectRetryCount=5;ConnectRetryInterval=10;`
+  `<login>` is the SQL server admin login shown on the server's Overview page in the Azure portal (a plain name, no `@`). It is NOT the Microsoft account you sign in to the portal with: an email-style value fails with error 40532 (`Cannot open server "<domain>" requested by the login`), because Azure reads `name@x` as `user@servername`. In `.env`, keep the whole value on one line inside double quotes and write each `$` in the password as `$$` (compose treats a single `$` as a variable). The retry settings help a connection that drops while idle; they did NOT make the migration job survive a paused database (see the retry loop below).
 - JDBC (Java services; `SPRING_DATASOURCE_URL` plus separate `SPRING_DATASOURCE_USERNAME` and `SPRING_DATASOURCE_PASSWORD`):
   `jdbc:sqlserver://karwan-sql.database.windows.net:1433;databaseName=DiscoveryServiceDb;encrypt=true;trustServerCertificate=false;loginTimeout=60;`
 - Local development uses `trustServerCertificate=true` against a container with a self-signed certificate. Production must verify the server certificate (`TrustServerCertificate=False`).
@@ -205,7 +206,20 @@ The first connection to a paused free database takes roughly 30 to 60 seconds wh
 
 **What it is.** `karwan-user-service-migrate` is an EF Core migrations bundle (a self-contained executable) in a tiny `runtime-deps` image, built from `src/services/user-service/Dockerfile.migrate`. It applies every pending user-service migration and exits. The Java services keep applying their own schema through Flyway at startup (unchanged); user-service never migrates itself (no `Migrate()` in `Program.cs`), so this job is the only thing that creates its tables.
 
-**How it is meant to run.** One-shot, from the VM (the only IP the Azure firewall allows), before the new user-service version starts. `deploy.sh` will invoke it in T123; until then run it by hand. It reads the connection string from `ConnectionStrings__UserDb`, the same env var the service uses (a `--connection "<string>"` argument overrides it). Running it again is safe: it applies only migrations missing from `__EFMigrationsHistory` and otherwise reports that the database is up to date. The first run against a paused free database may take 30 to 60 seconds while it resumes; the connection string template above already carries `Connection Timeout=60`.
+**How it is meant to run.** One-shot, from the VM (the only IP the Azure firewall allows), before the new user-service version starts. `deploy.sh` will invoke it in T123; until then run it by hand. It reads the connection string from `ConnectionStrings__UserDb`, the same env var the service uses (a `--connection "<string>"` argument overrides it). Running it again is safe: it applies only migrations missing from `__EFMigrationsHistory` and otherwise reports that the database is up to date. The first run against a paused free database may take 30 to 60 seconds while it resumes; the connection string template above already carries `Connection Timeout`.
+
+**First run against a paused database fails once; that is expected (verified 2026-12-30).** Azure answers the first login during a resume with error 40613 ("Database 'UserServiceDb' ... is not currently available") instead of holding the connection, and the job has no retry. The failed attempt still wakes the database, so run the job again about a minute later. To automate that until `deploy.sh` (T123) does it:
+
+```
+for i in 1 2 3 4; do
+  docker compose --env-file .env -f docker-compose.prod.yml --profile jobs run --rm user-service-migrate && break
+  echo "attempt $i failed, waiting 30s"; sleep 30
+done
+```
+
+A good run prints `Applying migration ...` lines and `Done.`; a second run prints "No migrations were applied".
+
+**First production sequence on the VM (done 2026-12-30).** (1) Fill `IMAGE_TAG`, `GHCR_OWNER`, `GOOGLE_CLIENT_ID`, `USER_DB_CONNECTION` in `.env`; generate `INTERNAL_SERVICE_KEY` and `JWT__RSAPRIVATEKEYPEM` on the VM so neither leaves it (run the JWT command only once: a new key signs everyone out). (2) `docker compose ... config --quiet`. (3) `... --profile jobs pull user-service user-service-migrate`. (4) Run the migration job (retry loop above). (5) `docker compose ... up -d user-service`; a running container keeps the environment it started with, so after any later `.env` change run `up -d user-service` again to recreate it. (6) The web build bakes the Google client id in at build time (`angular.json`), so `GOOGLE_CLIENT_ID` in `.env` must be the same id, and `https://kaarwan.duckdns.org` must be an authorised JavaScript origin on that OAuth client. Mind the long SSH sessions: a dropped connection mid-pull does not stop an already finished pull, and `tmux` keeps a long job alive.
 
 **Runtime identifier.** The bundle is machine code for one CPU, chosen by the build argument `MIGRATION_RID` (default `linux-x64` for the current x86 VM; `linux-arm64` for the opt-in arm64 path). The RID is never written in the Dockerfile. Keep it consistent with the image platform if you pass `--platform`.
 
